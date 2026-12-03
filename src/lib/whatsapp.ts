@@ -1,6 +1,11 @@
 export const contactWhatsAppUrl = "https://wa.me/5592994093977";
 
+export function catalogWhatsAppUrl() {
+  const message = "Olá! Vim pelo site do Lanche Falcão e gostaria de mais informações sobre o cardápio.";
+  return `${contactWhatsAppUrl}?text=${encodeURIComponent(message)}`;
+}
+
 export function orderWhatsAppUrl(orderId: string) {
-  const message = `Olá! Fiz um pedido pelo site Lanche Falcão. Meu pedido é o #${orderId} e gostaria de entrar em contato com a lanchonete.`;
+  const message = `Olá! Gostaria de obter informações sobre meu pedido nº ${orderId}, realizado pelo site do Lanche Falcão.`;
   return `${contactWhatsAppUrl}?text=${encodeURIComponent(message)}`;
 }

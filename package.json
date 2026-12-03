@@ -4,6 +4,9 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "dev:local": "node scripts/homologacao.mjs dev",
+    "local:check": "node scripts/homologacao.mjs check",
+    "local:migrate": "node scripts/homologacao.mjs migrate",
     "build": "prisma generate && next build",
     "start": "next start",
     "lint": "eslint",
@@ -22,7 +25,9 @@
     "test:payment-production": "node --conditions=react-server --test --test-isolation=none tests/payment-production.test.mjs",
     "test:webhook:postgres": "node --conditions=react-server --env-file=.env scripts/test-auth.mjs webhook-postgres",
     "test:deploy": "node --conditions=react-server --test --test-isolation=none tests/deploy.test.mjs",
-    "test": "npm run test:identificacao && npm run test:otp && npm run test:auth && npm run test:otp-rate-limit && npm run test:pedidos && npm run test:webhook && npm run test:deploy && npm run test:payment-production"
+    "test:perfil-admin": "node --conditions=react-server --env-file=.env scripts/test-auth.mjs perfil-admin",
+    "test": "npm run test:openapi && npm run test:identificacao && npm run test:otp && npm run test:auth && npm run test:otp-rate-limit && npm run test:pedidos && npm run test:webhook && npm run test:deploy && npm run test:payment-production",
+    "test:openapi": "node --conditions=react-server --test tests/openapi.test.mjs"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
@@ -30,11 +35,15 @@
     "dotenv": "^18.0.4",
     "libphonenumber-js": "^1.13.14",
     "next": "16.4.6",
+    "pdf-lib": "1.17.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "server-only": "^0.0.1"
+    "server-only": "^0.0.1",
+    "swagger-ui-dist": "5.36.0",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
+    "@apidevtools/swagger-parser": "13.1.0",
     "@playwright/test": "^1.63.0",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
@@ -50,10 +59,20 @@
   "overrides": {
     "@prisma/config": {
       "effect": "3.22.1"
+    },
+    "cross-spawn": "7.1.0",
+    "eslint-config-next": {
+      "typescript-eslint": "8.73.0"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "11.0.8"
     }
   },
   "type": "module",
   "engines": {
     "node": "24.x"
+  },
+  "scarfSettings": {
+    "enabled": false
   }
 }

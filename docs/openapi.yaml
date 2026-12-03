@@ -1,0 +1,1185 @@
+openapi: 3.1.0
+info:
+  title: API do Lanche Falcão
+  version: 1.0.0
+  description:
+    API REST para o aplicativo do Lanche Falcão.
+servers:
+  - url: /
+tags:
+  - name: Autenticação e OTP
+  - name: Clientes
+  - name: Perfil
+  - name: Catálogo
+    description: Produtos disponíveis no site, referenciados por productId no pedido.
+  - name: Checkout
+  - name: Pedidos
+  - name: Pagamentos Pix
+  - name: Pagamentos em dinheiro
+  - name: Webhooks
+  - name: Reconciliação
+  - name: Comprovantes PDF
+  - name: Autenticação administrativa
+  - name: Administração de clientes
+  - name: Administração de pedidos
+  - name: Documentação
+paths:
+  /api/auth/otp/solicitar:
+    post:
+      tags: [Autenticação e OTP]
+      operationId: solicitarOtp
+      summary: Solicitar código de verificação por SMS
+      description: O desafio vale cinco minutos. Um reenvio bem-sucedido invalida desafios anteriores ativos do mesmo telefone. O telefone deve ser brasileiro, e os limites de envio e as restrições do ambiente se aplicam. LIMITE_EXCEDIDO pode trazer Retry-After.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nome, telefone]
+              properties:
+                nome: { type: string, minLength: 1, maxLength: 100 }
+                telefone: { type: string, description: Telefone brasileiro válido aceito pelo normalizador. }
+      responses:
+        '200':
+          description: SMS solicitado e desafio registrado.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enviado, desafioId]
+                properties:
+                  enviado: { const: true }
+                  desafioId: { $ref: '#/components/schemas/DesafioId' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/ProviderError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/auth/otp/verificar:
+    post:
+      tags: [Autenticação e OTP]
+      operationId: verificarOtp
+      summary: Verificar código e iniciar sessão de cliente
+      description: Aceita quatro dígitos como texto, incluindo zeros à esquerda. Um desafio aceita até cinco erros. A verificação bem-sucedida consome o desafio e estabelece a sessão pelo cookie. Um código incorreto retorna CODIGO_INCORRETO; quando o limite de erros é atingido, retorna TENTATIVAS_ESGOTADAS.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [desafioId, codigo]
+              properties:
+                desafioId: { $ref: '#/components/schemas/DesafioId' }
+                codigo: { type: string, pattern: '^[0-9]{4}$', writeOnly: true }
+      responses:
+        '200':
+          description: Sessão de cliente criada.
+          headers:
+            Set-Cookie: { schema: { type: string }, description: Cookie de sessão HttpOnly. }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verificado, autenticado]
+                properties:
+                  verificado: { const: true }
+                  autenticado: { const: true }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/ProviderError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/auth/me:
+    get:
+      tags: [Autenticação e OTP, Clientes]
+      operationId: consultarSessaoCliente
+      summary: Consultar a sessão do cliente
+      security: [{ cliente: [] }]
+      responses:
+        '200':
+          description: Sessão válida e dados do titular.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [autenticado, cliente, checkoutScope]
+                properties:
+                  autenticado: { const: true }
+                  cliente: { $ref: '#/components/schemas/ClienteBasico' }
+                  checkoutScope: { $ref: '#/components/schemas/CheckoutScope' }
+        '401':
+          description: Sessão ausente ou inválida.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NaoAutenticado' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/auth/logout:
+    post:
+      tags: [Autenticação e OTP]
+      operationId: encerrarSessaoCliente
+      summary: Encerrar sessão de cliente
+      description: Revoga a sessão quando presente e instrui o navegador a remover o cookie. A chamada sem sessão também pode retornar sucesso.
+      security: [{ cliente: [] }, {}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody: { $ref: '#/components/requestBodies/EmptyJson' }
+      responses:
+        '200': { $ref: '#/components/responses/Logout' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/clientes/identificar:
+    post:
+      tags: [Clientes, Checkout]
+      operationId: identificarTelefone
+      summary: Validar e normalizar telefone para o checkout
+      description: A resposta não informa se o telefone já está cadastrado. Este endpoint não envia SMS nem cria sessão.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [telefone]
+              properties:
+                telefone: { type: string, description: Telefone brasileiro válido. }
+      responses:
+        '200':
+          description: Telefone normalizado e apto a seguir para verificação.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [telefone, podeProsseguirParaVerificacao]
+                properties:
+                  telefone: { $ref: '#/components/schemas/Telefone' }
+                  podeProsseguirParaVerificacao: { const: true }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/perfil:
+    get:
+      tags: [Perfil]
+      operationId: consultarPerfil
+      summary: Consultar perfil e histórico da conta
+      description: Retorna apenas os pedidos do titular. A lista resumida indica elegibilidade de comprovante e de retomada Pix.
+      security: [{ cliente: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Titular, total de pedidos e página do histórico.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Perfil' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/pedidos:
+    get:
+      tags: [Pedidos]
+      operationId: listarPedidos
+      summary: Listar pedidos do titular
+      security: [{ cliente: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Pedidos do mais recente para o mais antigo, com cursor para continuar.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pedidos, proximoCursor]
+                properties:
+                  pedidos: { type: array, items: { $ref: '#/components/schemas/Pedido' } }
+                  proximoCursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [Pedidos, Checkout, Catálogo, Pagamentos em dinheiro]
+      operationId: criarPedido
+      summary: Registrar pedido
+      description: |
+        O servidor valida os identificadores de produto, usa os preços do catálogo e calcula R$ 3,00 para entrega ou zero para retirada.
+        Preços vindos do cliente não são aceitos. Informe o endereço apenas em entrega.
+        Em dinheiro, indique se precisa de troco e, em caso positivo, informe um valor maior ou igual ao total. O pedido inicia como pendente e pode seguir para preparo. O recebimento é confirmado na administração.
+        Criar pedido não realiza uma cobrança. A mesma chave por cliente e o mesmo conteúdo normalizado devolvem o pedido existente.
+        Reutilizar a chave com conteúdo diferente retorna IDEMPOTENCIA_CONFLITO. Enviar um Checkout-Scope incompatível retorna CHECKOUT_SESSAO_ALTERADA.
+      security: [{ cliente: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: Checkout-Scope
+          in: header
+          required: false
+          description: Valor opaco retornado pela consulta da sessão atual.
+          schema: { $ref: '#/components/schemas/CheckoutScope' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NovoPedido' }
+            examples:
+              retiradaEmDinheiro:
+                summary: Exemplo ilustrativo de retirada sem troco
+                value: { tipo: RETIRADA, formaPagamento: DINHEIRO, precisaTroco: false, itens: [{ productId: ovo-coberto, quantity: 1 }] }
+              retiradaViaPix:
+                summary: Exemplo ilustrativo de pedido via Pix
+                value: { tipo: RETIRADA, formaPagamento: PIX, itens: [{ productId: ovo-coberto, quantity: 2 }] }
+      responses:
+        '200': { $ref: '#/components/responses/Pedido' }
+        '201':
+          description: Pedido criado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PedidoEnvelope' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/pedidos/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PedidoId'
+    get:
+      tags: [Pedidos]
+      operationId: consultarPedido
+      summary: Consultar pedido do titular
+      security: [{ cliente: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Pedido' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    patch:
+      tags: [Pedidos, Checkout, Pagamentos Pix, Pagamentos em dinheiro]
+      operationId: alterarFormaPagamento
+      summary: Alterar a forma de pagamento sem criar outro pedido
+      description: Exige pedido recebido em estado financeiro elegível e ausência de tentativa incompatível. O servidor valida troco sobre o total já gravado. A troca para cartão está desabilitada.
+      security: [{ cliente: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/SelecaoPagamento'
+              additionalProperties: false
+              properties:
+                formaPagamento: true
+                precisaTroco: true
+                trocoParaCentavos: true
+      responses:
+        '200': { $ref: '#/components/responses/Pedido' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/pedidos/{id}/pagamento:
+    parameters:
+      - $ref: '#/components/parameters/PedidoId'
+    get:
+      tags: [Pagamentos Pix]
+      operationId: consultarPagamentoLocal
+      summary: Consultar tentativa e situação armazenadas
+      description: A leitura não consulta o provedor. Após o vencimento conhecido, as instruções Pix deixam de ser exibidas.
+      security: [{ cliente: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Pagamento' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [Pagamentos Pix]
+      operationId: processarPagamentoPix
+      summary: Iniciar, reconciliar ou solicitar cancelamento de Pix
+      description: |
+        Envie exclusivamente consultar=true para reconciliar, ou cancelarPix=true para solicitar cancelamento.
+        Para iniciar, use iniciarPix=true no ambiente de teste ou informe payer conforme o ambiente.
+        Ao iniciar, é obrigatório enviar Idempotency-Key UUID. Reutilize a mesma chave e o mesmo corpo para repetir uma tentativa.
+        Uma situação incerta não autoriza criar outra cobrança, e um pedido pago retorna a situação existente.
+        O Pix novo solicita 30 minutos ao provedor. A consulta ou solicitação de cancelamento pode retornar ainda pendente.
+      security: [{ cliente: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - name: Idempotency-Key
+          in: header
+          description: Obrigatória somente ao iniciar. A consulta e o cancelamento não utilizam essa chave.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AcaoPix' }
+            examples:
+              consultar: { value: { consultar: true } }
+              solicitarCancelamento: { value: { cancelarPix: true } }
+      responses:
+        '200': { $ref: '#/components/responses/Pagamento' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/pagamentos/config:
+    get:
+      tags: [Pagamentos Pix, Checkout]
+      operationId: consultarConfiguracaoPagamento
+      summary: Consultar configuração pública do provedor
+      description: Retorna a chave pública apenas à sessão válida. O e-mail de teste é retornado no ambiente de teste; em produção o campo é nulo. A rota não habilita cartão e não divulga o token privado.
+      security: [{ cliente: [] }]
+      responses:
+        '200':
+          description: Configuração pública disponível.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [publicKey, ambiente, payerEmail]
+                properties:
+                  publicKey: { type: string }
+                  ambiente: { type: string, enum: [test, production] }
+                  payerEmail: { type: [string, 'null'], format: email }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/pedidos/{id}/comprovante:
+    get:
+      tags: [Comprovantes PDF, Pagamentos em dinheiro, Pagamentos Pix]
+      operationId: baixarComprovante
+      summary: Baixar comprovante em PDF
+      description: Requer que o pedido pertença ao cliente e não esteja cancelado. Pix deve estar aprovado. Dinheiro deve estar aprovado com recebimento registrado no valor integral.
+      security: [{ cliente: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PedidoId'
+      responses:
+        '200':
+          description: Comprovante em PDF para download.
+          headers:
+            Content-Disposition: { schema: { type: string }, description: Anexo com nome de arquivo do comprovante. }
+          content:
+            application/pdf: {}
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/webhooks/mercado-pago:
+    x-local-only: true
+    post:
+      tags: [Webhooks]
+      operationId: receberWebhookOrders
+      summary: Receber notificação autenticada de Order
+      description: A notificação precisa estar assinada pelo provedor. O aceite ocorre após registro durável, inclusive para duplicatas. A conciliação confirma o estado no provedor antes de atualizar o pagamento. Não use exemplos para gerar notificações.
+      security: [{ assinaturaWebhook: [] }]
+      parameters:
+        - name: type
+          in: query
+          required: true
+          schema: { const: order }
+        - name: data.id
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/OrderExternaId' }
+        - name: x-request-id
+          in: header
+          required: true
+          description: Identificador da requisição emitido pelo provedor.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, data]
+              properties:
+                type: { const: order }
+                api_version: { const: v1 }
+                data:
+                  type: object
+                  required: [id]
+                  properties:
+                    id: { $ref: '#/components/schemas/OrderExternaId' }
+      responses:
+        '200':
+          description: Registro aceito, sem indicar aprovação financeira.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recebido]
+                properties:
+                  recebido: { const: true }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/interno/pagamentos/reconciliar:
+    x-local-only: true
+    get:
+      tags: [Reconciliação]
+      operationId: reconciliarAgendamentoVercel
+      summary: Processar lote pelo agendamento da Vercel
+      description: Exige credencial Bearer do agendamento. Consulta tentativas e eventos pendentes sem iniciar novas cobranças.
+      security: [{ agendador: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Reconcile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [Reconciliação]
+      operationId: reconciliarAgendamentoExterno
+      summary: Processar lote por agendador externo
+      description: Usa credencial Bearer própria, independente da requerida pelo GET. Não exige corpo e não inicia novas cobranças.
+      security: [{ agendador: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Reconcile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/admin/sessao:
+    x-local-only: true
+    get:
+      tags: [Autenticação administrativa]
+      operationId: consultarSessaoAdmin
+      summary: Consultar a sessão administrativa
+      security: [{ admin: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/AdminSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [Autenticação administrativa]
+      operationId: iniciarSessaoAdmin
+      summary: Entrar com uma conta administrativa
+      description: Sessão de até oito horas, independente da sessão de cliente. As tentativas de login são limitadas.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [login, senha]
+              properties:
+                login: { type: string, minLength: 3, maxLength: 80, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{2,79}$' }
+                senha: { type: string, minLength: 1, maxLength: 256, format: password, writeOnly: true, description: Limite de 256 bytes. }
+      responses:
+        '200':
+          description: Sessão administrativa iniciada.
+          headers:
+            Set-Cookie: { schema: { type: string }, description: Cookie administrativo HttpOnly. }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Autenticado' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [Autenticação administrativa]
+      operationId: encerrarSessaoAdmin
+      summary: Encerrar a sessão administrativa
+      description: Revoga a sessão quando presente e instrui o navegador a remover seu cookie.
+      security: [{ admin: [] }, {}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody: { $ref: '#/components/requestBodies/EmptyJson' }
+      responses:
+        '200': { $ref: '#/components/responses/Logout' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/admin/painel:
+    x-local-only: true
+    get:
+      tags: [Administração de pedidos]
+      operationId: consultarPainelAdmin
+      summary: Consultar indicadores operacionais e de vendas
+      description: O recorte de hoje usa o fuso America/Manaus. Os valores de vendas aprovadas estão em centavos.
+      security: [{ admin: [] }]
+      responses:
+        '200':
+          description: Contagens e totais do painel.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pedidosHoje, aguardandoPreparo, emPreparo, concluidos, clientes, vendasPagas, vendasHoje]
+                properties:
+                  pedidosHoje: { type: integer, minimum: 0 }
+                  aguardandoPreparo: { type: integer, minimum: 0 }
+                  emPreparo: { type: integer, minimum: 0 }
+                  concluidos: { type: integer, minimum: 0 }
+                  clientes: { type: integer, minimum: 0 }
+                  vendasPagas: { $ref: '#/components/schemas/Centavos' }
+                  vendasHoje: { $ref: '#/components/schemas/Centavos' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/admin/clientes:
+    x-local-only: true
+    get:
+      tags: [Administração de clientes]
+      operationId: listarClientesAdmin
+      summary: Listar e buscar clientes
+      security: [{ admin: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AdminPage'
+        - name: busca
+          in: query
+          schema: { type: string }
+          description: Busca por nome ou pelos dígitos do telefone. Utiliza até os primeiros 100 caracteres após aparar espaços.
+      responses:
+        '200':
+          description: Página de clientes, com indicação de próxima página.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, more]
+                properties:
+                  rows: { type: array, items: { $ref: '#/components/schemas/ClienteAdmin' } }
+                  more: { type: boolean }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/admin/pedidos:
+    x-local-only: true
+    get:
+      tags: [Administração de pedidos]
+      operationId: listarPedidosAdmin
+      summary: Listar e filtrar pedidos
+      security: [{ admin: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AdminPage'
+        - name: tipo
+          in: query
+          schema: { $ref: '#/components/schemas/TipoPedido' }
+        - name: formaPagamento
+          in: query
+          schema: { $ref: '#/components/schemas/MetodoPagamento' }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/StatusPedido' }
+        - name: statusPagamento
+          in: query
+          schema: { $ref: '#/components/schemas/StatusPagamento' }
+        - name: cliente
+          in: query
+          schema: { type: string, format: uuid }
+        - name: data
+          in: query
+          description: Data de criação no fuso America/Manaus.
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Página de pedidos, com indicação de próxima página.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, more]
+                properties:
+                  rows: { type: array, items: { $ref: '#/components/schemas/PedidoResumoAdmin' } }
+                  more: { type: boolean }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/admin/pedido:
+    x-local-only: true
+    get:
+      tags: [Administração de pedidos]
+      operationId: consultarPedidoAdmin
+      summary: Consultar detalhe e histórico de alterações
+      security: [{ admin: [] }]
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Pedido, histórico e operações disponíveis.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PedidoDetalheAdmin' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      tags: [Administração de pedidos, Pagamentos em dinheiro]
+      operationId: alterarPedidoAdmin
+      summary: Avançar, cancelar ou confirmar recebimento em dinheiro
+      description: |
+        Avanço e cancelamento exigem o estado operacional anterior ainda válido. O cancelamento se aplica ao pedido em dinheiro elegível, antes de preparo e sem tentativa ativa.
+        Entrega progride de PEDIDO_RECEBIDO para EM_PREPARACAO, PRONTO, SAIU_PARA_ENTREGA e ENTREGUE. Retirada passa por EM_PREPARACAO e PRONTO_PARA_RETIRADA antes de RETIRADO. Um registro legado de retirada em PRONTO também pode avançar se aprovado.
+        Pix precisa de aprovação para liberar o preparo. A lista de operações retornada no detalhe descreve o estado no momento da leitura; a alteração é revalidada no servidor.
+        A confirmação monetária exige confirmado=true quando o pedido em dinheiro está pendente e pronto para retirada ou saiu para entrega. Registra o total integral uma única vez; repetir uma confirmação já registrada retorna sucesso. A conclusão de retirada ou entrega em dinheiro exige registro de recebimento.
+        No modo de recuperação, as alterações ficam indisponíveis.
+      security: [{ admin: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AcaoAdmin' }
+      responses:
+        '200':
+          description: Operação concluída ou recebimento já confirmado.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [atualizado]
+                properties:
+                  atualizado: { const: true }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/MediaType' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/openapi:
+    get:
+      tags: [Documentação]
+      operationId: baixarOpenApi
+      summary: Obter a especificação OpenAPI
+      description: A versão completa está disponível apenas na homologação local em loopback. Publicações retornam somente o contrato público.
+      responses:
+        '200':
+          description: Documento OpenAPI 3.1 em JSON.
+          content:
+            application/json:
+              schema: { type: object }
+components:
+  securitySchemes:
+    cliente:
+      type: apiKey
+      in: cookie
+      name: __Host-lf_session
+      description: Sessão verificada por OTP, com validade de 30 dias. Na homologação local sem HTTPS, o nome é lf_session.
+    admin:
+      type: apiKey
+      in: cookie
+      name: __Host-lf_admin
+      description: Sessão administrativa independente. Na homologação local sem HTTPS, o nome é lf_admin.
+    assinaturaWebhook:
+      type: apiKey
+      in: header
+      name: x-signature
+      description: Assinatura enviada pelo provedor.
+    agendador:
+      type: http
+      scheme: bearer
+      description: Credencial independente para cada mecanismo de agendamento.
+  parameters:
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: Origem exata da área que atende a solicitação. Mutações também exigem Content-Type application/json.
+      schema: { type: string }
+    PedidoId:
+      name: id
+      in: path
+      required: true
+      description: Identificador do pedido.
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limite
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Use proximoCursor da página anterior. O pedido precisa pertencer à sessão atual.
+      schema: { type: string, format: uuid }
+    AdminPage:
+      name: pagina
+      in: query
+      description: Página de até 20 registros.
+      schema: { type: integer, minimum: 1, maximum: 500, default: 1 }
+  requestBodies:
+    EmptyJson:
+      description: O logout não usa dados do corpo. Se enviar corpo JSON, use um objeto vazio.
+      content:
+        application/json:
+          schema: { type: object }
+          example: {}
+  responses:
+    Invalid:
+      description: JSON, identificador de desafio, idempotência, filtro ou paginação inválida, conforme a operação.
+      content: &errorContent
+        application/json:
+          schema: { $ref: '#/components/schemas/Erro' }
+    Unauthorized:
+      description: Sessão ou credencial ausente ou inválida.
+      content: *errorContent
+    Forbidden:
+      description: Origem ou acesso não autorizado.
+      content: *errorContent
+    NotFound:
+      description: Recurso inexistente, inacessível ao titular ou identificador de pedido inválido.
+      content: *errorContent
+    Conflict:
+      description: A solicitação conflita com o estado atual, a sessão, o histórico de idempotência ou a elegibilidade da operação.
+      content: *errorContent
+    Expired:
+      description: Código ou desafio expirado.
+      content: *errorContent
+    TooLarge:
+      description: Corpo da notificação excede o limite.
+      content: *errorContent
+    MediaType:
+      description: A operação exige Content-Type application/json.
+      content: *errorContent
+    Validation:
+      description: Campos presentes, mas rejeitados pelas validações da operação.
+      content: *errorContent
+    RateLimited:
+      description: Limite de tentativas ou de solicitações atingido.
+      content: *errorContent
+    ProviderError:
+      description: O provedor de SMS rejeitou a operação ou retornou uma resposta inesperada.
+      content: *errorContent
+    Unavailable:
+      description: Serviço, configuração ou operação temporariamente indisponível.
+      content: *errorContent
+    Logout:
+      description: Solicitação concluída e instrução para remover o cookie.
+      headers:
+        Set-Cookie: { schema: { type: string }, description: Invalidação do cookie da área. }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/NaoAutenticado' }
+    Pedido:
+      description: Pedido do titular, incluindo seus valores gravados.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PedidoEnvelope' }
+    Pagamento:
+      description: Estado do pedido e da última tentativa, se houver.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Pagamento' }
+    Reconcile:
+      description: Contadores do lote de reconciliação.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [tentativasConsultadas, notificacoesSelecionadas]
+            properties:
+              tentativasConsultadas: { type: integer, minimum: 0 }
+              notificacoesSelecionadas: { type: integer, minimum: 0 }
+    AdminSession:
+      description: Sessão administrativa válida.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Autenticado' }
+  schemas:
+    Erro:
+      type: object
+      required: [erro]
+      properties:
+        erro: { type: string, description: Código de erro da operação. }
+        mensagem: { type: string, description: Mensagem quando fornecida pela operação. }
+      examples:
+        - { erro: PEDIDO_NAO_ENCONTRADO, mensagem: Pedido não encontrado. }
+    Autenticado:
+      type: object
+      required: [autenticado]
+      properties:
+        autenticado: { const: true }
+    NaoAutenticado:
+      type: object
+      required: [autenticado]
+      properties:
+        autenticado: { const: false }
+    DesafioId:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+      description: Identificador opaco do desafio de verificação.
+    CheckoutScope:
+      type: string
+      description: Identificador opaco de escopo retornado pela sessão. Não substitui o cookie.
+    Telefone:
+      type: string
+      description: Telefone brasileiro normalizado em formato internacional.
+    ClienteBasico:
+      type: object
+      required: [nome, telefone]
+      properties:
+        nome: { type: string }
+        telefone: { $ref: '#/components/schemas/Telefone' }
+    ClienteVerificado:
+      allOf:
+        - $ref: '#/components/schemas/ClienteBasico'
+        - type: object
+          required: [telefoneVerificado]
+          properties:
+            telefoneVerificado: { type: boolean }
+    Perfil:
+      type: object
+      required: [cliente, totalPedidos, pedidos, proximoCursor]
+      properties:
+        cliente: { $ref: '#/components/schemas/ClienteVerificado' }
+        totalPedidos: { type: integer, minimum: 0 }
+        pedidos:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/HistoricoPedido'
+              - type: object
+                required: [comprovante, retomarPix]
+                properties:
+                  comprovante: { type: boolean }
+                  retomarPix: { type: boolean }
+        proximoCursor: { type: [string, 'null'], format: uuid }
+    TipoPedido:
+      type: string
+      enum: [RETIRADA, ENTREGA]
+    MetodoPagamento:
+      type: string
+      enum: [PIX, DINHEIRO, CARTAO]
+      description: CARTAO pode aparecer em registros ou seleções aceitas pelo contrato. Novas cobranças de cartão estão desabilitadas.
+    MetodoPagamentoRegistrado:
+      oneOf:
+        - $ref: '#/components/schemas/MetodoPagamento'
+        - type: 'null'
+    StatusPedido:
+      type: string
+      enum: [PEDIDO_RECEBIDO, EM_PREPARACAO, PRONTO, SAIU_PARA_ENTREGA, ENTREGUE, PRONTO_PARA_RETIRADA, RETIRADO, CANCELADO]
+    StatusPagamento:
+      type: string
+      enum: [PENDENTE, APROVADO, RECUSADO, CANCELADO, ESTORNADO, ESTORNADO_PARCIAL, CONTESTADO]
+    Centavos:
+      type: integer
+      minimum: 0
+    Totais:
+      type: object
+      required: [subtotalCentavos, taxaEntregaCentavos, totalCentavos]
+      properties:
+        subtotalCentavos: { $ref: '#/components/schemas/Centavos' }
+        taxaEntregaCentavos: { $ref: '#/components/schemas/Centavos' }
+        totalCentavos: { $ref: '#/components/schemas/Centavos' }
+    SelecaoPagamento:
+      type: object
+      required: [formaPagamento]
+      properties:
+        formaPagamento: { $ref: '#/components/schemas/MetodoPagamento' }
+        precisaTroco: { type: boolean }
+        trocoParaCentavos: { type: [integer, 'null'], minimum: 1, maximum: 2147483647 }
+      allOf:
+        - if:
+            properties:
+              formaPagamento: { const: DINHEIRO }
+          then:
+            required: [precisaTroco]
+            if:
+              properties:
+                precisaTroco: { const: true }
+            then:
+              required: [trocoParaCentavos]
+              properties:
+                trocoParaCentavos: { type: integer }
+            else:
+              properties:
+                trocoParaCentavos: { type: 'null' }
+          else:
+            properties:
+              precisaTroco: false
+              trocoParaCentavos: false
+    Endereco:
+      type: object
+      required: [postalCode, street, number, neighborhood, city, state]
+      additionalProperties: false
+      properties:
+        postalCode: { type: string, pattern: '^[0-9]{5}-?[0-9]{3}$' }
+        street: { type: string, minLength: 1, maxLength: 200 }
+        number: { type: string, minLength: 1, maxLength: 200 }
+        neighborhood: { type: string, minLength: 1, maxLength: 200 }
+        city: { type: string, minLength: 1, maxLength: 200 }
+        state: { type: string, pattern: '^[A-Za-z]{2}$', description: Sigla válida de UF brasileira. }
+        complement: { type: [string, 'null'], maxLength: 200 }
+        reference: { type: [string, 'null'], maxLength: 200 }
+    NovoPedido:
+      type: object
+      required: [tipo, formaPagamento, itens]
+      additionalProperties: false
+      properties:
+        tipo: { $ref: '#/components/schemas/TipoPedido' }
+        formaPagamento: { $ref: '#/components/schemas/MetodoPagamento' }
+        precisaTroco: { type: boolean }
+        trocoParaCentavos: { type: [integer, 'null'] }
+        itens:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: Cada productId deve ser distinto.
+          items:
+            type: object
+            required: [productId, quantity]
+            additionalProperties: false
+            properties:
+              productId: { type: string, pattern: '^[a-z0-9-]{1,100}$' }
+              quantity: { type: integer, minimum: 1, maximum: 100 }
+        endereco:
+          oneOf:
+            - $ref: '#/components/schemas/Endereco'
+            - type: 'null'
+      allOf:
+        - $ref: '#/components/schemas/SelecaoPagamento'
+        - if:
+            properties:
+              tipo: { const: ENTREGA }
+          then:
+            required: [endereco]
+            properties:
+              endereco: { type: object }
+          else:
+            properties:
+              endereco: { type: 'null' }
+    ItemPedido:
+      type: object
+      required: [produtoId, nomeProduto, precoUnitarioCentavos, quantidade, subtotalCentavos]
+      properties:
+        produtoId: { type: string }
+        nomeProduto: { type: string }
+        precoUnitarioCentavos: { $ref: '#/components/schemas/Centavos' }
+        quantidade: { type: integer, minimum: 1 }
+        subtotalCentavos: { $ref: '#/components/schemas/Centavos' }
+    HistoricoPedido:
+      allOf:
+        - $ref: '#/components/schemas/Totais'
+        - type: object
+          required: [id, criadoEm, tipo, status, statusPagamento, formaPagamento, itens]
+          properties:
+            id: { type: string, format: uuid }
+            criadoEm: { type: string, format: date-time }
+            tipo: { $ref: '#/components/schemas/TipoPedido' }
+            status: { $ref: '#/components/schemas/StatusPedido' }
+            statusPagamento: { $ref: '#/components/schemas/StatusPagamento' }
+            formaPagamento: { $ref: '#/components/schemas/MetodoPagamentoRegistrado' }
+            itens: { type: array, items: { $ref: '#/components/schemas/ItemPedido' } }
+    Pedido:
+      allOf:
+        - $ref: '#/components/schemas/HistoricoPedido'
+        - type: object
+          required: [atualizadoEm, liberadoParaPreparo, precisaTroco, trocoParaCentavos]
+          properties:
+            atualizadoEm: { type: string, format: date-time }
+            liberadoParaPreparo: { type: boolean }
+            precisaTroco: { type: [boolean, 'null'] }
+            trocoParaCentavos: { type: [integer, 'null'] }
+            endereco: { $ref: '#/components/schemas/Endereco', description: Presente somente para entrega. }
+    PedidoEnvelope:
+      type: object
+      required: [pedido]
+      properties:
+        pedido: { $ref: '#/components/schemas/Pedido' }
+    AcaoPix:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [consultar]
+          properties:
+            consultar: { const: true }
+        - type: object
+          additionalProperties: false
+          required: [cancelarPix]
+          properties:
+            cancelarPix: { const: true }
+        - type: object
+          additionalProperties: false
+          required: [iniciarPix]
+          properties:
+            iniciarPix: { const: true }
+        - type: object
+          additionalProperties: false
+          required: [payer]
+          properties:
+            payer:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 254, description: E-mail conforme as regras do ambiente de teste ou produção. }
+                first_name: { const: APRO, description: Admitido somente para Pix de teste. }
+                identification:
+                  type: object
+                  required: [type, number]
+                  properties:
+                    type: { const: CPF }
+                    number: { type: string, pattern: '^[0-9]{11}$', writeOnly: true }
+    Pagamento:
+      type: object
+      required: [pedido, serverTime, tentativa]
+      properties:
+        pedido:
+          allOf:
+            - $ref: '#/components/schemas/Totais'
+            - type: object
+              required: [id, formaPagamento, statusPagamento, liberadoParaPreparo]
+              properties:
+                id: { type: string, format: uuid }
+                formaPagamento: { $ref: '#/components/schemas/MetodoPagamentoRegistrado' }
+                statusPagamento: { $ref: '#/components/schemas/StatusPagamento' }
+                liberadoParaPreparo: { type: boolean }
+        serverTime: { type: string, format: date-time }
+        tentativa:
+          type: [object, 'null']
+          required: [id, statusExterno, detalheExterno, codigoErro, podeTentarNovamente, pixExpiraEm, podeSolicitarCancelamento, aguardando, qrCode, qrCodeBase64, ticketUrl]
+          properties:
+            id: { type: string, format: uuid }
+            statusExterno: { type: [string, 'null'] }
+            detalheExterno: { type: [string, 'null'] }
+            codigoErro: { type: [string, 'null'] }
+            podeTentarNovamente: { type: boolean }
+            pixExpiraEm: { type: [string, 'null'], format: date-time }
+            podeSolicitarCancelamento: { type: boolean }
+            aguardando: { type: boolean }
+            qrCode: { type: [string, 'null'] }
+            qrCodeBase64: { type: [string, 'null'], contentEncoding: base64 }
+            ticketUrl: { type: [string, 'null'], format: uri }
+    OrderExternaId:
+      type: string
+      pattern: '^ORD[a-zA-Z0-9]{10,60}$'
+      description: Identificador de Order do provedor, igual na query e no corpo.
+    ClienteAdmin:
+      allOf:
+        - $ref: '#/components/schemas/ClienteVerificado'
+        - type: object
+          required: [id, criadoEm, _count]
+          properties:
+            id: { type: string, format: uuid }
+            criadoEm: { type: string, format: date-time }
+            _count:
+              type: object
+              required: [pedidos]
+              properties:
+                pedidos: { type: integer, minimum: 0 }
+    PedidoResumoAdmin:
+      type: object
+      required: [id, criadoEm, totalCentavos, tipo, formaPagamento, status, statusPagamento, cliente]
+      properties:
+        id: { type: string, format: uuid }
+        criadoEm: { type: string, format: date-time }
+        totalCentavos: { $ref: '#/components/schemas/Centavos' }
+        tipo: { $ref: '#/components/schemas/TipoPedido' }
+        formaPagamento: { $ref: '#/components/schemas/MetodoPagamentoRegistrado' }
+        status: { $ref: '#/components/schemas/StatusPedido' }
+        statusPagamento: { $ref: '#/components/schemas/StatusPagamento' }
+        cliente:
+          type: object
+          required: [nome]
+          properties:
+            nome: { type: string }
+    PedidoDetalheAdmin:
+      allOf:
+        - $ref: '#/components/schemas/HistoricoPedido'
+        - type: object
+          required: [atualizadoEm, precisaTroco, trocoParaCentavos, entregaCep, entregaRua, entregaNumero, entregaBairro, entregaCidade, entregaUf, entregaComplemento, entregaReferencia, pagamentoConfirmadoEm, cliente, alteracoes, recebimentoDinheiro, podeReceber, podeCancelar, proximo]
+          properties:
+            atualizadoEm: { type: string, format: date-time }
+            precisaTroco: { type: [boolean, 'null'] }
+            trocoParaCentavos: { type: [integer, 'null'] }
+            entregaCep: { type: [string, 'null'] }
+            entregaRua: { type: [string, 'null'] }
+            entregaNumero: { type: [string, 'null'] }
+            entregaBairro: { type: [string, 'null'] }
+            entregaCidade: { type: [string, 'null'] }
+            entregaUf: { type: [string, 'null'] }
+            entregaComplemento: { type: [string, 'null'] }
+            entregaReferencia: { type: [string, 'null'] }
+            pagamentoConfirmadoEm: { type: [string, 'null'], format: date-time }
+            cliente: { $ref: '#/components/schemas/ClienteBasico' }
+            alteracoes: { type: array, items: { $ref: '#/components/schemas/AlteracaoAdmin' } }
+            recebimentoDinheiro:
+              oneOf:
+                - $ref: '#/components/schemas/RecebimentoDinheiro'
+                - type: 'null'
+            podeReceber: { type: boolean }
+            podeCancelar: { type: boolean }
+            proximo:
+              oneOf:
+                - $ref: '#/components/schemas/StatusPedido'
+                - type: 'null'
+            somenteLeitura: { const: true, description: Presente durante a recuperação administrativa somente para consulta. }
+    Operador:
+      type: object
+      required: [login]
+      properties:
+        login: { type: string }
+    AlteracaoAdmin:
+      type: object
+      required: [id, anterior, novo, criadoEm, admin]
+      properties:
+        id: { type: string, format: uuid }
+        anterior: { $ref: '#/components/schemas/StatusPedido' }
+        novo: { $ref: '#/components/schemas/StatusPedido' }
+        criadoEm: { type: string, format: date-time }
+        admin: { $ref: '#/components/schemas/Operador' }
+    RecebimentoDinheiro:
+      type: object
+      required: [valorCentavos, anterior, novo, criadoEm, admin]
+      properties:
+        valorCentavos: { $ref: '#/components/schemas/Centavos' }
+        anterior: { const: PENDENTE }
+        novo: { const: APROVADO }
+        criadoEm: { type: string, format: date-time }
+        admin: { $ref: '#/components/schemas/Operador' }
+    AcaoAdmin:
+      type: object
+      required: [id, acao]
+      properties:
+        id: { type: string, format: uuid }
+        acao: { enum: [avancar, cancelar, receber] }
+        anterior: { $ref: '#/components/schemas/StatusPedido' }
+        confirmado: { type: boolean }
+      if:
+        properties:
+          acao: { const: receber }
+      then:
+        required: [confirmado]
+        properties:
+          confirmado: { const: true }
+      else:
+        required: [anterior]

@@ -1,3 +1,4 @@
+import { usePaymentFixture } from "./support/payment-config.mjs";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { beforeEach, after, test } from "node:test";
@@ -14,6 +15,7 @@ if(!["localhost","127.0.0.1","[::1]"].includes(url.hostname)||url.port!=="5433"|
 let cliente, pedido, attempt, remote, calls, jobs, sequence=0;
 const secret="isolated-webhook-secret";
 beforeEach(async t=>{
+  usePaymentFixture(t, "test", "isolated-access", "isolated-public");
   for(const [key,value] of Object.entries({MERCADO_PAGO_AMBIENTE:"test",MERCADO_PAGO_ACCESS_TOKEN:"isolated-access",MERCADO_PAGO_PUBLIC_KEY:"isolated-public",MERCADO_PAGO_WEBHOOK_SECRET:secret})) {
     const previous=process.env[key]; process.env[key]=value;
     t.after(()=>{if(previous===undefined) delete process.env[key]; else process.env[key]=previous;});
@@ -58,6 +60,7 @@ test("reserva real serializa webhook e consulta manual sem manter lock na rede",
   let entered,release;
   const started=new Promise(resolve=>{entered=resolve;});const gate=new Promise(resolve=>{release=resolve;});
   t.mock.method(globalThis,"fetch",async()=>{calls.push({});entered();await gate;return Response.json(remote);});
+  await prisma.tentativaPagamento.update({where:{id:attempt.id},data:{reconciliadaEm:new Date(0)}});
   const manual=processPayment(cliente.id,pedido.id);await started;
   try {
     await receive(notification());await drain();
@@ -87,7 +90,9 @@ test("duplo clique no pagamento não cria duas Orders nem gira chave",async t=>{
   assert.equal(await prisma.tentativaPagamento.count({where:{pedidoId:next.id}}),1);
 });
 for(const [status,detail,expected] of [["refunded","refunded","ESTORNADO"],["processed","partially_refunded","ESTORNADO_PARCIAL"],["charged_back","in_process","CONTESTADO"]]) test(`reconciliação após aprovação: ${expected}`,async()=>{
-  await reconcileAttempt(attempt.id);state(status,detail);await processPayment(cliente.id,pedido.id);
+  await reconcileAttempt(attempt.id);state(status,detail);
+  await prisma.tentativaPagamento.update({where:{id:attempt.id},data:{reconciliadaEm:new Date(0)}});
+  await processPayment(cliente.id,pedido.id);
   assert.equal((await order()).statusPagamento,expected);assert.equal((await paymentView(cliente.id,pedido.id)).tentativa.podeTentarNovamente,false);
   const count=calls.length;await processPayment(cliente.id,pedido.id,{iniciarPix:true},randomUUID());assert.equal(calls.length,count);
 });

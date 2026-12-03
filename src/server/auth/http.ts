@@ -4,8 +4,11 @@ import { otpFailure, otpJson } from "../infobip/http.ts";
 import { OtpError } from "../infobip/otp.ts";
 import { OtpRateLimitError } from "./otp-rate-limit.ts";
 
-export function protectMutation(request: Request) {
-  if (request.headers.get("origin") !== new URL(request.url).origin ||
+import { mutationOrigin } from "../../lib/site-origins.ts";
+
+export function protectMutation(request: Request, area: "client" | "admin" = "client") {
+  const expectedOrigin = mutationOrigin(request, area);
+  if (!expectedOrigin || request.headers.get("origin") !== expectedOrigin ||
       ![null, "same-origin", "none"].includes(request.headers.get("sec-fetch-site"))) {
     throw new AuthError("ORIGEM_INVALIDA", 403, "Origem da solicitação não permitida.");
   }

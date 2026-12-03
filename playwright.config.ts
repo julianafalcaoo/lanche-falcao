@@ -6,6 +6,10 @@ export default defineConfig({
   webServer: {
     command: "node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 3100",
     url: "http://127.0.0.1:3100", reuseExistingServer: false, timeout: 120000,
-    env: { INFOBIP_API_KEY: "", INFOBIP_API_BASE_URL: "", INFOBIP_2FA_APPLICATION_ID: "", INFOBIP_2FA_MESSAGE_ID: "" },
+    env: {
+      LF_PLAYWRIGHT_BUILD: "1",
+      INFOBIP_API_KEY: "", INFOBIP_API_BASE_URL: "", INFOBIP_2FA_APPLICATION_ID: "", INFOBIP_2FA_MESSAGE_ID: "",
+      MERCADO_PAGO_AMBIENTE: "test", MERCADO_PAGO_ACCESS_TOKEN: "", MERCADO_PAGO_PUBLIC_KEY: "",
+    },
   },
 });

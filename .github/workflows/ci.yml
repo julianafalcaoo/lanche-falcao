@@ -52,14 +52,20 @@ jobs:
         run: npm run lint
       - name: Testes com serviços simulados
         run: |
+          node --conditions=react-server --test tests/identificacao.test.mjs
           npm run test:otp
           npm run test:webhook
           npm run test:payment-production
           npm run test:deploy
+          npm run test:openapi
       - name: Integração com PostgreSQL
         run: |
+          node --conditions=react-server scripts/test-auth.mjs auth
+          node --conditions=react-server scripts/test-auth.mjs otp-rate-limit
           node --conditions=react-server scripts/test-auth.mjs pedidos
           node --conditions=react-server scripts/test-auth.mjs mercado-pago
+          node --conditions=react-server scripts/test-auth.mjs webhook-postgres
+          node --conditions=react-server scripts/test-auth.mjs perfil-admin
       - name: Build de produção
         run: npm run build
       - name: Instalar Chromium

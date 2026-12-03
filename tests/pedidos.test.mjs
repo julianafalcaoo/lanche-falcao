@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import { prisma } from "../src/lib/prisma.ts";
 import { products } from "../src/data/menu.ts";
-import { newToken, sessionCookieName, tokenHash } from "../src/server/auth/session.ts";
+import { checkoutScopeForCliente, newToken, sessionCookieName, tokenHash } from "../src/server/auth/session.ts";
 import { POST, GET as list } from "../src/app/api/pedidos/route.ts";
 import { GET as detail, PATCH } from "../src/app/api/pedidos/[id]/route.ts";
 import { parsePedido } from "../src/server/pedidos/validation.ts";
@@ -59,14 +59,16 @@ function changePayment(id, body, cookie = a.cookie) {
 test("troca para dinheiro no mesmo pedido preserva o snapshot e a chave original", async () => {
   const key = randomUUID();
   const pedido = await created(delivery, key);
+  assert.equal(pedido.taxaEntregaCentavos, 300);
+  assert.equal(pedido.totalCentavos, pedido.subtotalCentavos + 300);
   assert.equal((await changePayment(pedido.id, { formaPagamento: "DINHEIRO", precisaTroco: false }, b.cookie)).status, 404);
   assert.equal((await changePayment(pedido.id, { formaPagamento: "DINHEIRO", precisaTroco: true, trocoParaCentavos: 799 })).status, 422);
-  const response = await changePayment(pedido.id, { formaPagamento: "DINHEIRO", precisaTroco: true, trocoParaCentavos: 1000 });
+  const response = await changePayment(pedido.id, { formaPagamento: "DINHEIRO", precisaTroco: true, trocoParaCentavos: pedido.totalCentavos });
   assert.equal(response.status, 200);
   const changed = (await response.json()).pedido;
   assert.equal(changed.id, pedido.id);
   assert.equal(changed.formaPagamento, "DINHEIRO");
-  assert.equal(changed.trocoParaCentavos, 1000);
+  assert.equal(changed.trocoParaCentavos, pedido.totalCentavos);
   assert.equal(changed.totalCentavos, pedido.totalCentavos);
   assert.deepEqual(changed.endereco, pedido.endereco);
   assert.deepEqual(changed.itens, pedido.itens);
@@ -89,6 +91,30 @@ test("troca preserva tentativas incertas, ativas e pagamentos aprovados", async 
   assert.equal((await changePayment(pedido.id, money)).status, 409);
   assert.equal((await prisma.tentativaPagamento.findUnique({ where: { id: attempt.id } })).orderId, orderId);
   assert.equal((await prisma.pedido.findUnique({ where: { id: pedido.id } })).formaPagamento, "PIX");
+});
+
+test("intenção de outra conta é recusada antes de reutilizar a chave", async () => {
+  const key = randomUUID();
+  const scope = checkoutScopeForCliente(a.id);
+  const wrongAccount = await post(pickup, key, b.cookie, { "Checkout-Scope": scope });
+  assert.equal(wrongAccount.status, 409);
+  assert.equal((await wrongAccount.json()).erro, "CHECKOUT_SESSAO_ALTERADA");
+  await empty();
+  assert.equal((await post(pickup, key, a.cookie, { "Checkout-Scope": scope })).status, 201);
+  assert.equal((await post(pickup, key, b.cookie, { "Checkout-Scope": checkoutScopeForCliente(b.id) })).status, 201);
+});
+
+test("Pix definitivamente expirado permite dinheiro e preserva a tentativa", async () => {
+  const pedido = await created(delivery);
+  const attempt = await prisma.tentativaPagamento.create({ data: {
+    pedidoId: pedido.id, chaveCliente: randomUUID(), chaveProvedor: randomUUID(),
+    requisicaoHash: "a".repeat(64), statusLocal: "CANCELADO", detalheExterno: "expired", encerrada: true,
+  } });
+  await prisma.pedido.update({ where: { id: pedido.id }, data: { statusPagamento: "CANCELADO" } });
+  const changed = await changePayment(pedido.id, { formaPagamento: "DINHEIRO", precisaTroco: false });
+  assert.equal(changed.status, 200);
+  assert.equal((await changed.json()).pedido.totalCentavos, pedido.totalCentavos);
+  assert.deepEqual(await prisma.tentativaPagamento.findUniqueOrThrow({ where: { id: attempt.id } }), attempt);
 });
 
 test("retirada autenticada cria snapshots reais, status inicial e centavos inteiros", async () => {

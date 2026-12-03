@@ -6,7 +6,7 @@ import { POST as solicitar } from "../src/app/api/auth/otp/solicitar/route.ts";
 import { POST as verificar } from "../src/app/api/auth/otp/verificar/route.ts";
 import { GET as me } from "../src/app/api/auth/me/route.ts";
 import { POST as logout } from "../src/app/api/auth/logout/route.ts";
-import { tokenHash, sessionCookie, SESSION_SECONDS } from "../src/server/auth/session.ts";
+import { checkoutScopeForCliente, tokenHash, sessionCookie, SESSION_SECONDS } from "../src/server/auth/session.ts";
 
 const database = new URL(process.env.DATABASE_URL).pathname.slice(1);
 if (!/^lf_auth_test_[a-f0-9]{24}$/.test(database) || database !== process.env.AUTH_TEST_DATABASE) {
@@ -62,7 +62,7 @@ test("valida nome, telefone, JSON, origem e conteúdo antes de enviar SMS", asyn
   for (const nome of [undefined, null, "", "   ", 42, "a".repeat(101), "Maria\nSilva"]) {
     assert.equal((await solicitar(request({ nome, telefone }))).status, 422);
   }
-  for (const value of ["123", "", null, "+12025550123"]) {
+  for (const value of ["(92) 3232-0000", "(92) 99999-999", "(00) 99999-9999", "+1 202 555 0123", "", "123", "", null, "+12025550123"]) {
     assert.equal((await solicitar(request({ nome: "Maria", telefone: value }))).status, 422);
   }
   assert.equal((await solicitar(new Request("http://localhost", { method: "POST", headers: { origin: "http://localhost", "content-type": "application/json" } }))).status, 400);
@@ -130,7 +130,7 @@ test("OTP correto cria cliente verificado, sessão persistente com hash e me mí
     const response = await me(getRequest(cookie.split(";")[0]));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
-    assert.deepEqual(await response.json(), { autenticado: true, cliente: { nome: "Maria", telefone } });
+    assert.deepEqual(await response.json(), { autenticado: true, cliente: { nome: "Maria", telefone }, checkoutScope: checkoutScopeForCliente(row.clienteId) });
   }
   assert.equal((await verificar(request({ desafioId: id, codigo: "0123" }))).status, 409);
   assert.equal(await prisma.sessao.count(), 1);
@@ -165,13 +165,108 @@ test("submissões simultâneas do mesmo desafio fazem uma verificação e uma se
   assert.equal(fetch.mock.callCount(), 2);
 });
 
-test("dois desafios concorrentes do mesmo telefone não duplicam cliente", async () => {
+test("reenvio invalida o desafio anterior e só o novo autentica", async () => {
   const a = await challenge("Primeiro");
+  await prisma.desafioOtp.update({ where: { id: a }, data: { expiraEm: new Date(Date.now() + 60_000) } });
   const b = await challenge("Segundo");
+  const previous = await prisma.desafioOtp.findUniqueOrThrow({ where: { id: a } });
+  const current = await prisma.desafioOtp.findUniqueOrThrow({ where: { id: b } });
+  assert.equal(previous.estado, "INVALIDADO");
+  assert.equal(current.expiraEm - current.criadoEm, 300_000);
+  assert.ok(current.expiraEm > previous.expiraEm);
   const results = await Promise.all([verificar(request({ desafioId: a, codigo: "0123" })), verificar(request({ desafioId: b, codigo: "0123" }))]);
-  assert.deepEqual(results.map((r) => r.status), [200, 200]);
+  assert.deepEqual(results.map((r) => r.status), [409, 200]);
   assert.equal(await prisma.cliente.count(), 1);
-  assert.equal(await prisma.sessao.count(), 2);
+  assert.equal(await prisma.sessao.count(), 1);
+  assert.equal((await verificar(request({ desafioId: b, codigo: "0123" }))).status, 409);
+});
+
+test("tentativas locais bloqueiam o quinto erro e ignoram indisponibilidade temporária", async () => {
+  const id = await challenge();
+  const submit = () => verificar(request({ desafioId: id, codigo: "0123" }));
+  fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  assert.equal((await submit()).status, 503);
+  const read = () => prisma.desafioOtp.findUniqueOrThrow({ where: { id } });
+  assert.equal((await read()).tentativasIncorretas, 0);
+  fetch.mock.mockImplementation(async () => Response.json({ pinId: sentPin, verified: false, pinError: "WRONG_PIN" }));
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    assert.equal((await submit()).status, 422);
+    assert.equal((await read()).tentativasIncorretas, attempt);
+  }
+  const exhausted = await submit();
+  assert.equal(exhausted.status, 429);
+  assert.equal((await exhausted.json()).erro, "TENTATIVAS_ESGOTADAS");
+  assert.equal((await read()).estado, "INVALIDADO");
+  assert.equal((await read()).tentativasIncorretas, 5);
+  assert.equal((await submit()).status, 409);
+  assert.equal(fetch.mock.callCount(), 7);
+  await noIdentity();
+});
+
+test("a quinta tentativa ainda pode autenticar", async () => {
+  const id = await challenge();
+  await prisma.desafioOtp.update({ where: { id }, data: { tentativasIncorretas: 4 } });
+  await login(id);
+});
+
+test("falha no envio ou na persistência mantém o desafio anterior", async () => {
+  const id = await challenge();
+  const resend = async () => {
+    await prisma.limiteOtp.updateMany({ data: { expiraEm: new Date(0) } });
+    return solicitar(request({ nome: "Maria", telefone }));
+  };
+  fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  assert.equal((await resend()).status, 503);
+  // O mesmo pinId provoca violação de unicidade após a invalidação na transação.
+  fetch.mock.mockImplementationOnce(async () => Response.json({ pinId: sentPin, smsStatus: "MESSAGE_SENT" }));
+  assert.equal((await resend()).status, 503);
+  assert.equal((await prisma.desafioOtp.findUniqueOrThrow({ where: { id } })).estado, "PENDENTE");
+  await login(id);
+});
+
+test("resposta atrasada de envio não substitui um desafio de solicitação mais recente", async () => {
+  await challenge();
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const sending = new Promise(resolve => { started = resolve; });
+  fetch.mock.mockImplementationOnce(async () => {
+    started();
+    await gate;
+    return Response.json({ pinId: randomBytes(16).toString("hex"), smsStatus: "MESSAGE_SENT" });
+  });
+  await prisma.limiteOtp.updateMany({ data: { expiraEm: new Date(0) } });
+  const older = solicitar(request({ nome: "Maria", telefone }));
+  await sending;
+  try {
+    const newest = await challenge();
+    release();
+    assert.equal((await older).status, 409);
+    const usable = await prisma.desafioOtp.findMany({ where: { estado: "PENDENTE" }, select: { id: true } });
+    assert.deepEqual(usable, [{ id: newest }]);
+    await login(newest);
+  } finally { release(); }
+});
+
+test("reenvio invalida desafio em processamento antes de ele criar uma sessão", async () => {
+  const id = await challenge();
+  const previousPin = sentPin;
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const verifying = new Promise(resolve => { started = resolve; });
+  fetch.mock.mockImplementationOnce(async () => {
+    started();
+    await gate;
+    return Response.json({ pinId: previousPin, verified: true });
+  });
+  const previous = verificar(request({ desafioId: id, codigo: "0123" }));
+  await verifying;
+  try {
+    const newest = await challenge();
+    release();
+    assert.equal((await previous).status, 409);
+    await noIdentity();
+    await login(newest);
+  } finally { release(); }
 });
 
 test("sessão inválida/expirada é recusada; logout revoga e limpa cookie sem alterar cliente", async () => {

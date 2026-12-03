@@ -34,6 +34,6 @@ npm run dev
 ```
 
 Acesse `http://localhost:3000` no navegador.
-
+Para a documentação Swagger, acesse [Swagger UI](http://127.0.0.1:3106/docs)
 
 O site está disponível em: `https://lanche-falcao.vercel.app/`

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useCallback, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useCart } from "@/components/cart/cart-provider";
 import type { AddressErrors, CheckoutSelection } from "@/types/checkout";
@@ -14,24 +14,44 @@ import { paymentError, reaisToCentavos, type PaymentSelection } from "@/lib/paym
 import { useCheckoutOrder } from "./use-checkout-order";
 import { PaymentStage } from "./payment-stage";
 import { checkoutIntent } from "@/lib/checkout-intent";
+import { deliveryFeeCents } from "@/lib/delivery";
 import { CART_STORAGE_KEY, parseCart } from "@/lib/cart";
+import { checkoutRequest, validOrder } from "./payment-api";
+import type { CheckoutOrder } from "@/types/checkout-payment";
 import styles from "./checkout-page.module.css";
 
-export function CheckoutPage({ cardAvailable, onContinue }: { cardAvailable: boolean; onContinue?: (selection: CheckoutSelection) => void }) {
+export function CheckoutPage({ cardAvailable, academicDemo = false, onContinue }: { cardAvailable: boolean; academicDemo?: boolean; onContinue?: (selection: CheckoutSelection) => void }) {
   const { items, ready, totalInCents, clearCart } = useCart();
   const session = useCurrentCustomer();
-  const draft = useCheckoutDraft();
+  const draft = useCheckoutDraft(session.status === "authenticated" ? session.customer.checkoutScope :
+    session.status === "guest" ? null : undefined);
   const { orderType, setOrderType, address, setAddress, ready: draftReady, setPayment } = draft;
   const intentBody = { tipo: orderType === "pickup" ? "RETIRADA" : orderType === "delivery" ? "ENTREGA" : null, itens: items,
     endereco: address, formaPagamento: draft.formaPagamento, precisaTroco: draft.precisaTroco,
     trocoParaCentavos: draft.precisaTroco ? reaisToCentavos(draft.trocoValor) : null };
   const intent = checkoutIntent(intentBody);
-  const flow = useCheckoutOrder(ready && draftReady ? intent : null);
+  const flow = useCheckoutOrder(ready && draftReady ? intent : null, session.customer?.checkoutScope ?? null);
   const [paymentMessage, setPaymentMessage] = useState("");
   const [errors, setErrors] = useState<AddressErrors>({});
   const [typeError, setTypeError] = useState("");
   const [feedback, setFeedback] = useState("");
   const formRef = useRef<HTMLFormElement>(null);
+  const scope = session.customer?.checkoutScope;
+  const [history, setHistory] = useState<{ scope: string; orders?: CheckoutOrder[]; error?: string }>();
+  const [recovered, setRecovered] = useState<{ scope: string; order: CheckoutOrder }>();
+  const updateRecovered = useCallback((order: CheckoutOrder) => {
+    setRecovered(previous => previous?.order.id === order.id ? { ...previous, order } : previous);
+  }, []);
+  async function recentOrders(owner: string) {
+    setHistory({ scope: owner });
+    try {
+      const result = await checkoutRequest<{ pedidos: unknown[] }>("/api/pedidos");
+      const orders = result.pedidos.filter(validOrder);
+      setHistory(previous => previous?.scope === owner ? { scope: owner, orders } : previous);
+    } catch {
+      setHistory(previous => previous?.scope === owner ? { scope: owner, error: "Não foi possível consultar seus pedidos." } : previous);
+    }
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -57,7 +77,7 @@ export function CheckoutPage({ cardAvailable, onContinue }: { cardAvailable: boo
       setPaymentMessage("Cartão. Escolha Pix ou dinheiro.");
       return;
     }
-    const paymentValidation = paymentError(draft, totalInCents);
+    const paymentValidation = paymentError(draft, totalInCents + deliveryFeeCents(orderType === "delivery"));
     setPaymentMessage(paymentValidation);
     if (paymentValidation) {
       formRef.current?.querySelector<HTMLInputElement>(draft.formaPagamento ? '[name="trocoValor"]' : '[name="formaPagamento"]')?.focus();
@@ -82,8 +102,22 @@ export function CheckoutPage({ cardAvailable, onContinue }: { cardAvailable: boo
   }
 
   return <main className={`container ${styles.page}`}>
+    {academicDemo && <p role="note">Demonstração acadêmica. O Pix usa credenciais de teste.</p>}
     <Link href="/carrinho" className={styles.back}>← Voltar ao carrinho</Link>
     <h1>Checkout</h1>
+    {scope && recovered?.scope === scope ? <>
+      <button type="button" className={styles.back} onClick={() => setRecovered(undefined)}>Voltar ao checkout</button>
+      <PaymentStage key={`${recovered.order.id}:${recovered.order.formaPagamento}`} order={recovered.order}
+        cardAvailable={cardAvailable} onMethodChanged={updateRecovered} onFinish={() => setRecovered(undefined)} />
+    </> : <>
+    {scope && !flow.request && <section className={styles.panel}>
+      <button type="button" className={styles.back} onClick={() => void recentOrders(scope)}>Consultar pedidos recentes</button>
+      {history?.scope === scope && (history.error ? <p role="alert">{history.error}</p> :
+        !history.orders ? <p role="status">Consultando pedidos…</p> : history.orders.length === 0 ? <p>Nenhum pedido encontrado.</p> :
+        <ul className={styles.items}>{history.orders.map(order => <li key={order.id}>
+          <button type="button" className={styles.back} onClick={() => setRecovered({ scope, order })}>Retomar pedido {order.id}</button>
+        </li>)}</ul>)}
+    </section>}
     {!ready || !draftReady || !flow.ready ? <p role="status">Carregando checkout…</p> : flow.request && session.status === "authenticated" ? <>
       {flow.order ? <PaymentStage key={`${flow.order.id}:${flow.order.formaPagamento}`} order={flow.order} cardAvailable={cardAvailable} onMethodChanged={flow.setOrder} onFinish={() => {
         // Preserva itens adicionados/alterados depois da criação deste pedido.
@@ -95,6 +129,7 @@ export function CheckoutPage({ cardAvailable, onContinue }: { cardAvailable: boo
       }} /> : <section className={styles.panel}><h2>Confirmar pedido</h2><p role="status">{flow.busy ? "Enviando pedido…" : "Retome a confirmação do mesmo pedido."}</p><button className={styles.primary} disabled={flow.busy} onClick={() => void flow.start()}>Tentar novamente</button>{flow.canEdit && <button className={styles.primary} onClick={flow.finish}>Corrigir pedido</button>}<p role="alert" className={styles.error}>{flow.error}</p></section>}
     </> : items.length === 0 ? <section className={styles.empty}>
       <h2>Seu carrinho está vazio.</h2><p>Adicione produtos para iniciar o checkout.</p><Link className={styles.primary} href="/#cardapio">Ver cardápio</Link>
+      {!scope && <CustomerIdentification session={session} />}
     </section> : <div className={styles.layout}>
       <div className={styles.panel}>
       <form id="checkout-delivery" ref={formRef} onSubmit={submit} noValidate>
@@ -122,5 +157,6 @@ export function CheckoutPage({ cardAvailable, onContinue }: { cardAvailable: boo
       </div>
       <OrderSummary delivery={orderType === "delivery"} />
     </div>}
+    </>}
   </main>;
 }

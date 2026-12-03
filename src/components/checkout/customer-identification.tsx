@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { MENSAGEM_CELULAR_INVALIDO, normalizarTelefoneBrasileiro } from "@/lib/telefone";
 import { CustomerApiError, customerRequest, formatCellphone } from "./customer-api";
 import { OtpVerification } from "./otp-verification";
 import { useCurrentCustomer } from "./use-current-customer";
@@ -50,11 +51,10 @@ function IdentificationForm({ onAuthenticated }: { onAuthenticated: () => Promis
     if (!nome.trim() || nome.trim().length > 100 || /[\x00-\x1f\x7f]/.test(nome)) {
       setError("Informe um nome de até 100 caracteres."); setFieldError("name"); nameInput.current?.focus(); return;
     }
-    if (telefone.replace(/\D/g, "").length !== 11) {
-      setError("Informe o celular com DDD e nove dígitos."); setFieldError("phone"); phoneInput.current?.focus(); return;
+    if (!normalizarTelefoneBrasileiro(telefone)) {
+      setError(MENSAGEM_CELULAR_INVALIDO); setFieldError("phone"); phoneInput.current?.focus(); return;
     }
     lock.current = true; setBusy("send");
-    setDesafioId(null);
     try {
       const data = await customerRequest("otp/solicitar", { nome: nome.trim(), telefone });
       if (data?.enviado !== true || typeof data.desafioId !== "string" || !/^[a-f0-9]{64}$/.test(data.desafioId)) throw new CustomerApiError("INDISPONIVEL");
@@ -76,7 +76,7 @@ function IdentificationForm({ onAuthenticated }: { onAuthenticated: () => Promis
       await onAuthenticated();
     } catch (failure) {
       setError(failure instanceof CustomerApiError ? failure.message : "Não foi possível verificar o código.");
-      if (!(failure instanceof CustomerApiError) || !["CODIGO_INCORRETO", "CODIGO_INVALIDO", "LIMITE_EXCEDIDO"].includes(failure.code)) setDesafioId(null);
+      if (!(failure instanceof CustomerApiError) || !["CODIGO_INCORRETO", "CODIGO_INVALIDO", "LIMITE_EXCEDIDO", "PROVEDOR_INDISPONIVEL"].includes(failure.code)) setDesafioId(null);
     } finally { lock.current = false; setBusy(null); }
   }
 
@@ -90,7 +90,11 @@ function IdentificationForm({ onAuthenticated }: { onAuthenticated: () => Promis
       onChange={(event) => setNome(event.target.value)} aria-invalid={fieldError === "name"} aria-describedby="identity-error" />
     <label htmlFor="customer-phone">Celular</label>
     <input ref={phoneInput} id="customer-phone" type="tel" inputMode="tel" autoComplete="tel-national" required placeholder="(00) 00000-0000" value={telefone} disabled={Boolean(busy)}
-      onChange={(event) => setTelefone(formatCellphone(event.target.value))} aria-invalid={fieldError === "phone"} aria-describedby="identity-error" />
+      onChange={(event) => {
+        const value = event.target.value;
+        const canMask = /^[\d\s()-]*$/.test(value) && value.replace(/\D/g, "").length <= 11;
+        setTelefone(canMask ? formatCellphone(value) : value);
+      }} aria-invalid={fieldError === "phone"} aria-describedby="identity-error" />
     <p id="identity-error" className={styles.error} role="alert">{error}</p>
     <button className={styles.primary} type="submit" disabled={Boolean(busy)}>{busy ? "Enviando código..." : "Enviar código"}</button>
     <p role="status" className={styles.hint}>{busy ? "Solicitando seu código…" : ""}</p>

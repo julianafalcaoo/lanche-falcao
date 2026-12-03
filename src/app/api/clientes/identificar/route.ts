@@ -1,4 +1,4 @@
-import { normalizarTelefoneBrasileiro } from "../../../../lib/telefone.ts";
+import { MENSAGEM_CELULAR_INVALIDO, normalizarTelefoneBrasileiro } from "../../../../lib/telefone.ts";
 import { buscarClientePorTelefone } from "../../../../server/clientes/repository.ts";
 
 export const runtime = "nodejs";
@@ -20,7 +20,7 @@ export async function POST(request: Request) {
   }
   const telefone = normalizarTelefoneBrasileiro(body.telefone);
   if (!telefone) {
-    return json({ erro: "TELEFONE_INVALIDO", mensagem: "Informe um telefone brasileiro válido com DDD." }, 422);
+    return json({ erro: "TELEFONE_INVALIDO", mensagem: MENSAGEM_CELULAR_INVALIDO }, 422);
   }
   try {
     await buscarClientePorTelefone(telefone);

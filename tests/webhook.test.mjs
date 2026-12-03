@@ -1,3 +1,4 @@
+import { usePaymentFixture } from "./support/payment-config.mjs";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
@@ -36,12 +37,13 @@ const storedAttempt = () => memory.rows("tentativaPagamento").find(row => row.id
 const runDailyCron = () => dailyCron(new Request("http://localhost/api/interno/pagamentos/reconciliar", { headers: { authorization: "Bearer unit-daily-cron" } }));
 
 beforeEach(t => {
+  usePaymentFixture(t);
   for (const [key, value] of Object.entries({ CRON_SECRET: "unit-daily-cron", MERCADO_PAGO_AMBIENTE: "test", MERCADO_PAGO_ACCESS_TOKEN: "unit-access", MERCADO_PAGO_PUBLIC_KEY: "unit-public", MERCADO_PAGO_WEBHOOK_SECRET: secret, MERCADO_PAGO_RECONCILIACAO_SECRET: "unit-worker" })) {
     const previous = process.env[key]; process.env[key] = value;
     t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
   }
   memory = paymentMemory(t, prisma);
-  pedido = { id: randomUUID(), clienteId: randomUUID(), totalCentavos: 800, formaPagamento: "PIX", statusPagamento: "PENDENTE" };
+  pedido = { id: randomUUID(), clienteId: randomUUID(), totalCentavos: 800, formaPagamento: "PIX", status: "PEDIDO_RECEBIDO", statusPagamento: "PENDENTE" };
   attempt = { id: randomUUID(), pedidoId: pedido.id, orderId, criadoEm: new Date(), chaveCliente: randomUUID(), chaveProvedor: randomUUID(), requisicaoHash: "saved-hash", statusLocal: "PENDENTE", statusExterno: "action_required", detalheExterno: "waiting_transfer", encerrada: false, bloqueadaAte: null, envios: 1, reconciliadaEm: null, metodoExterno: "pix", tipoMetodoExterno: "bank_transfer" };
   memory.insert("pedido", pedido); memory.insert("tentativaPagamento", attempt);
   remote = { id: orderId, type: "online", live_mode: false, external_reference: pedido.id, total_amount: "8.00", status: "processed", status_detail: "accredited", transactions: { payments: [{ amount: "8.00", status: "processed", status_detail: "accredited", payment_method: { id: "pix", type: "bank_transfer" } }] } };
@@ -105,7 +107,7 @@ test("ACK ocorre após persistir; processamento posterior consulta API antes de 
   assert.equal(storedAttempt().qrCode, null); assert.equal(calls.length, 1);
 });
 test("falha de persistência não confirma recepção", async t => {
-  prisma.webhookOrder.upsert = t.mock.fn(async () => { throw new Error("falha privada"); });
+  prisma.webhookOrder.createMany = t.mock.fn(async () => { throw new Error("falha privada"); });
   const response = await receive(notification()); assert.equal(response.status, 503); assert.equal(jobs.length, 0);
   assert.equal(JSON.stringify(await response.json()).includes("privada"), false);
 });
@@ -166,6 +168,7 @@ test("verificação manual e webhook concorrentes compartilham reserva e aplica�
   const gate = new Promise(resolve => { release = resolve; });
   const start = new Promise(resolve => { entered = resolve; });
   t.mock.method(globalThis, "fetch", async () => { calls.push({}); entered(); await gate; return Response.json(remote); });
+  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { reconciliadaEm: new Date(0) } });
   const manual = processPayment(pedido.clienteId, pedido.id); await start;
   await receive(notification()); await drain();
   assert.equal(memory.rows("webhookOrder")[0].codigoErro, "RECONCILIACAO_OCUPADA");
@@ -180,6 +183,7 @@ test("resposta de execução com lease vencido não substitui execução mais re
 });
 for (const [status, detail, expected] of [["refunded", "refunded", "ESTORNADO"], ["processed", "partially_refunded", "ESTORNADO_PARCIAL"], ["charged_back", "in_process", "CONTESTADO"], ["charged_back", "settled", "CONTESTADO"], ["charged_back", "reimbursed", "CONTESTADO"]]) test(`após aprovação: ${status}/${detail}`, async () => {
   await reconcileAttempt(attempt.id); state(status, detail);
+  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { reconciliadaEm: new Date(0) } });
   const view = await processPayment(pedido.clienteId, pedido.id);
   assert.equal(view.pedido.statusPagamento, expected); assert.equal(view.tentativa.podeTentarNovamente, false);
   const before = calls.length;
@@ -263,7 +267,7 @@ test("valor da transação divergente é rejeitado mesmo com total da Order corr
   assert.equal(storedOrder().statusPagamento, "PENDENTE");
 });
 test("worker recupera resposta perdida por busca e depois processa webhook desconhecido", async t => {
-  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { orderId: null } });
+  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { orderId: null, criadoEm: new Date(Date.now() - 61000) } });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     calls.push({ url, init }); assert.equal(init.method, undefined);
     return Response.json(url.includes("?") ? { data: [remote] } : remote);

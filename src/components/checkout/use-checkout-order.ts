@@ -5,29 +5,33 @@ import { checkoutRequest, CheckoutRequestError, validOrder } from "./payment-api
 import { checkoutIntent } from "@/lib/checkout-intent";
 
 const storageKey = "lanche-falcao:order-flow";
-export interface OrderRequest { key: string; body: Record<string, unknown>; pedidoId?: string }
-export function useCheckoutOrder(intent: string | null) {
+export interface OrderRequest { key: string; body: Record<string, unknown>; pedidoId?: string; scope: string }
+export function useCheckoutOrder(intent: string | null, scope: string | null) {
   const [savedRequest, setRequest] = useReducer((_: OrderRequest | null, value: OrderRequest | null) => value, null);
-  const request = intent && savedRequest && checkoutIntent(savedRequest.body) === intent ? savedRequest : null;
+  const request = intent && scope && savedRequest?.scope === scope && checkoutIntent(savedRequest.body) === intent ? savedRequest : null;
   const [order, setOrder] = useState<CheckoutOrder | null>(null);
-  const [ready, setReady] = useReducer((_: boolean, value: boolean) => value, false);
+  const [loadedScope, setLoadedScope] = useReducer((_: string | null, value: string | null) => value, null);
+  const ready = loadedScope === scope;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [canEdit, setCanEdit] = useState(false);
   const lock = useRef(false);
   useEffect(() => {
-    if (intent && savedRequest && checkoutIntent(savedRequest.body) !== intent) {
+    if (intent && scope && savedRequest?.scope === scope && checkoutIntent(savedRequest.body) !== intent) {
       sessionStorage.removeItem(storageKey);
       setRequest(null);
     }
-  }, [intent, savedRequest]);
+  }, [intent, savedRequest, scope]);
   useEffect(() => {
+    setRequest(null);
     try {
       const saved = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
-      if (saved && typeof saved.key === "string" && /^[a-f0-9-]{36}$/i.test(saved.key) && saved.body && typeof saved.body === "object" && !Array.isArray(saved.body) && (saved.pedidoId === undefined || (typeof saved.pedidoId === "string" && /^[a-f0-9-]{36}$/i.test(saved.pedidoId)))) setRequest({ key: saved.key, body: saved.body, pedidoId: saved.pedidoId });
+      if (scope && saved?.scope === scope && typeof saved.key === "string" && /^[a-f0-9-]{36}$/i.test(saved.key) && saved.body && typeof saved.body === "object" && !Array.isArray(saved.body) && (saved.pedidoId === undefined || (typeof saved.pedidoId === "string" && /^[a-f0-9-]{36}$/i.test(saved.pedidoId)))) {
+        setRequest({ key: saved.key, body: saved.body, pedidoId: saved.pedidoId, scope });
+      } else if (scope && saved) sessionStorage.removeItem(storageKey);
     } catch { /* Corrupt local data is never trusted by the API. */ }
-    setReady(true);
-  }, []);
+    setLoadedScope(scope);
+  }, [scope]);
   useEffect(() => {
     if (!request?.pedidoId) return;
     let active = true;
@@ -38,11 +42,11 @@ export function useCheckoutOrder(intent: string | null) {
     return () => { active = false; };
   }, [request?.pedidoId]);
   async function start(body?: Record<string, unknown>) {
-    if (lock.current) return;
+    if (lock.current || !scope) return;
     lock.current = true; setBusy(true); setError(""); setCanEdit(false);
     const startedIntent = intent;
     try {
-      const pending = request ?? { key: crypto.randomUUID(), body: body! };
+      const pending = request ?? { key: crypto.randomUUID(), body: body!, scope };
       if (!pending.body) throw new Error("Confira os dados do pedido.");
       if (checkoutIntent(pending.body) !== startedIntent) throw new Error("Confira os dados do pedido.");
       // Salva ANTES da rede; sem storage, não arriscar perder a chave em um reload.
@@ -50,11 +54,11 @@ export function useCheckoutOrder(intent: string | null) {
       setRequest(pending);
       const result = pending.pedidoId
         ? await checkoutRequest<{ pedido: CheckoutOrder }>(`/api/pedidos/${pending.pedidoId}`)
-        : await checkoutRequest<{ pedido: CheckoutOrder }>("/api/pedidos", pending.body, pending.key);
+        : await checkoutRequest<{ pedido: CheckoutOrder }>("/api/pedidos", pending.body, pending.key, "POST", { scope });
       if (!validOrder(result.pedido)) throw new Error("Resposta de pedido inválida. Tente recuperar novamente.");
       // A resposta de uma compra abandonada não pode substituir a compra atual.
       const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
-      if (stored?.key !== pending.key) return;
+      if (stored?.key !== pending.key || stored.scope !== scope) return;
       sessionStorage.setItem(storageKey, JSON.stringify({ ...pending, pedidoId: result.pedido.id }));
       setRequest({ ...pending, pedidoId: result.pedido.id }); setOrder(result.pedido);
     } catch (failure) {

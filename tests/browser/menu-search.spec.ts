@@ -1,5 +1,7 @@
 ﻿import { test, expect } from "@playwright/test";
 
+import { contactWhatsAppUrl, orderWhatsAppUrl } from "../../src/lib/whatsapp";
+
 for (const width of [320, 375, 430, 768, 1024, 1440]) {
   test(`pesquisa global, restauração e compra em ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -9,6 +11,16 @@ for (const width of [320, 375, 430, 768, 1024, 1440]) {
       return route.continue();
     });
     await page.goto("/");
+    const contact = page.getByRole("link", { name: "Falar pelo WhatsApp (abre em nova aba)" });
+    await expect(contact).toBeInViewport();
+    const catalogLink = new URL((await contact.getAttribute("href"))!);
+    const destination = new URL(contactWhatsAppUrl);
+    expect(catalogLink.origin + catalogLink.pathname).toBe(destination.origin + destination.pathname);
+    expect(catalogLink.searchParams.get("text")).toBe("Olá! Vim pelo site do Lanche Falcão e gostaria de mais informações sobre o cardápio.");
+    await expect(contact).toHaveAttribute("target", "_blank");
+    const orderLink = new URL(orderWhatsAppUrl("pedido-teste"));
+    expect(orderLink.origin + orderLink.pathname).toBe(destination.origin + destination.pathname);
+    expect(orderLink.searchParams.get("text")).toBe("Olá! Gostaria de obter informações sobre meu pedido nº pedido-teste, realizado pelo site do Lanche Falcão.");
     const search = page.getByRole("searchbox");
     const banner = page.locator(".welcome-banner");
     const filters = page.getByRole("group", { name: "Filtrar por categoria" });
@@ -56,5 +68,10 @@ for (const width of [320, 375, 430, 768, 1024, 1440]) {
     await page.getByRole("button", { name: "Limpar pesquisa", exact: true }).click();
     await expect(filters).toBeVisible();
     await expect(names).toHaveText(previousProducts);
+    await page.getByRole("button", { name: "Adicionar Suco de cupuaçu", exact: true }).click();
+    await page.goto("/carrinho");
+    await expect(page.getByText("Suco de cupuaçu", { exact: true })).toBeVisible();
+    await expect(page.getByText("Coxinha de frango", { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 }

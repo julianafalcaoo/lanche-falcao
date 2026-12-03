@@ -1,8 +1,13 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  distDir: process.env.LF_PLAYWRIGHT_BUILD === "1" ? ".next-playwright" : ".next",
   reactCompiler: true,
   poweredByHeader: false,
+  outputFileTracingIncludes: {
+    "/api/openapi": ["./docs/openapi.yaml"],
+    "/docs/assets/*": ["./node_modules/swagger-ui-dist/swagger-ui-bundle.js", "./node_modules/swagger-ui-dist/swagger-ui.css"],
+  },
   async headers() {
     return [{ source: "/:path*", headers: [
       { key: "X-Content-Type-Options", value: "nosniff" },
