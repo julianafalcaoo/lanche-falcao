@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import { normalizarTelefoneBrasileiro } from "../src/lib/telefone.ts";
 import { prisma } from "../src/lib/prisma.ts";
 import { POST } from "../src/app/api/clientes/identificar/route.ts";
+import { POST as solicitarOtp } from "../src/app/api/auth/otp/solicitar/route.ts";
 
 after(async () => { await prisma.$disconnect(); });
 
@@ -19,8 +20,24 @@ test("rejeita valores inválidos, DDD inválido, exterior, texto e ramal", () =>
     assert.equal(normalizarTelefoneBrasileiro(value), null);
   }
 });
-test("permite telefone fixo brasileiro válido", () => {
-  assert.equal(normalizarTelefoneBrasileiro("(11) 2345-6789"), "+551123456789");
+test("rejeita telefone fixo brasileiro válido", () => {
+  assert.equal(normalizarTelefoneBrasileiro("(11) 2345-6789"), null);
+});
+
+test("solicitação direta de OTP rejeita celulares inválidos antes de chamar a Infobip", async (t) => {
+  const provider = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("A Infobip não deveria ser chamada");
+  });
+  for (const telefone of ["", "(11) 2345-6789", "(00) 99999-9999", "(11) 99999-999", "+1 202 555 0123"]) {
+    const response = await solicitarOtp(new Request("https://app.invalid/api/auth/otp/solicitar", {
+      method: "POST",
+      headers: { origin: "https://app.invalid", "content-type": "application/json" },
+      body: JSON.stringify({ nome: "Teste", telefone }),
+    }));
+    assert.equal(response.status, 422);
+    assert.equal((await response.json()).erro, "TELEFONE_INVALIDO");
+  }
+  assert.equal(provider.mock.callCount(), 0);
 });
 
 function mockQuery(t, implementation) {
@@ -43,7 +60,7 @@ test("corpos inválidos são rejeitados antes de consultar o banco", async (t) =
     assert.equal(response.status, 400);
     assert.equal(response.headers.get("cache-control"), "no-store");
   }
-  for (const telefone of ["", " ", "abc", "123", "+1 213 373 4253"]) {
+  for (const telefone of ["", " ", "abc", "123", "(92) 3232-0000", "(92) 99999-999", "(00) 99999-9999", "+1 202 555 0123", "+1 213 373 4253"]) {
     assert.equal((await POST(request(JSON.stringify({ telefone })))).status, 422);
   }
   assert.equal(query.mock.callCount(), 0);

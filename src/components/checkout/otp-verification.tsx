@@ -23,6 +23,7 @@ export function OtpVerification({ busy, canVerify, error, onVerify, onResend, on
   return <form onSubmit={submit} noValidate className={styles.form}>
     <h3>Digite o código</h3>
     <p className={styles.hint}>Enviamos um código de 4 dígitos por SMS para o celular informado.</p>
+    <p className={styles.hint}>O código é válido por 5 minutos.</p>
     <label htmlFor="customer-otp">Código de 4 dígitos</label>
     <input ref={input} id="customer-otp" className={styles.otp} type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={4}
       disabled={Boolean(busy) || !canVerify} aria-invalid={invalid || Boolean(error)} aria-describedby="otp-error"

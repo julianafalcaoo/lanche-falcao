@@ -12,7 +12,7 @@ export async function reconciliationBatch() {
   // Recupera também respostas de criação perdidas, pelo caminho conservador de busca existente.
   const attempts = await prisma.tentativaPagamento.findMany({
     where: { AND: [
-      { OR: [{ orderId: { not: null } }, { encerrada: false, envios: { gt: 0 } }] },
+      { OR: [{ orderId: { not: null } }, { encerrada: false, envios: { gt: 0 }, criadoEm: { lte: new Date(Date.now() - 60000) } }] },
       { OR: [{ bloqueadaAte: null }, { bloqueadaAte: { lte: now } }] },
       { OR: [{ reconciliadaEm: null }, { reconciliadaEm: { lte: new Date(Date.now() - 60000) } }] },
     ] },

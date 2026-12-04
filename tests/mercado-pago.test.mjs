@@ -1,9 +1,10 @@
-﻿import assert from "node:assert/strict";
+import { usePaymentFixture } from "./support/payment-config.mjs";
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import { prisma } from "../src/lib/prisma.ts";
 import { criarPedido } from "../src/server/pedidos/service.ts";
-import { processPayment, paymentView } from "../src/server/mercado-pago/service.ts";
+import { cancelPix, processPayment, paymentView } from "../src/server/mercado-pago/service.ts";
 import { normalizeOrder, orderPayload, mercadoPago } from "../src/server/mercado-pago/client.ts";
 import { parsePayment } from "../src/server/mercado-pago/validation.ts";
 import { POST, GET } from "../src/app/api/pedidos/[id]/pagamento/route.ts";
@@ -21,6 +22,7 @@ function mockEnv(t, key, value) {
 }
 let cliente, cookie, calls;
 beforeEach(async t => {
+  usePaymentFixture(t, "test", "mock-private-access-token", "mock-public-key");
   mockEnv(t, "MERCADO_PAGO_ACCESS_TOKEN", "mock-private-access-token");
   mockEnv(t, "MERCADO_PAGO_PUBLIC_KEY", "mock-public-key");
   mockEnv(t, "MERCADO_PAGO_AMBIENTE", "test");
@@ -91,9 +93,8 @@ test("dinheiro cria pedido sem chamar Mercado Pago nem exigir credenciais", asyn
   assert.equal(calls.length, 0);
 });
 test("Ovo coberto persiste centavos exatos em dinheiro e no Pix", async t => {
-  mockEnv(t, "MERCADO_PAGO_AMBIENTE", "production");
-  mockEnv(t, "MERCADO_PAGO_ACCESS_TOKEN", "APP_USR-mock-production-private-key");
-  mockEnv(t, "MERCADO_PAGO_PUBLIC_KEY", "APP_USR-mock-production-public-key");
+  usePaymentFixture(t, "production", "APP_USR-" + "a".repeat(30), "APP_USR-" + "b".repeat(30));
+  mockEnv(t, "MERCADO_PAGO_WEBHOOK_SECRET", "fixture-webhook");
   for (const quantity of [1, 2]) {
     const total = quantity * 10;
     const expected = quantity === 1 ? "0.10" : "0.20";
@@ -133,6 +134,7 @@ test("PIX usa Orders, total server-side, referência local e chave gerada pelo s
   assert.equal(sent.total_amount, "8.00");
   assert.equal(sent.external_reference, pedido.id);
   assert.equal(sent.processing_mode, "automatic");
+  assert.equal(sent.transactions.payments[0].expiration_time, "PT30M");
   assert.deepEqual(sent.transactions.payments[0].payment_method, { id: "pix", type: "bank_transfer" });
   assert.notEqual(calls[0].init.headers["X-Idempotency-Key"], key);
   assert.equal(view.pedido.statusPagamento, "PENDENTE");
@@ -140,28 +142,73 @@ test("PIX usa Orders, total server-side, referência local e chave gerada pelo s
   assert.equal(view.tentativa.qrCodeBase64, "iVBORw0KGgoAAAANSUhEUg==");
   assert.equal(JSON.stringify(view).includes("mock-private"), false);
 });
-test("cartão aprovado envia somente token/metadados e não persiste token ou pagador", async () => {
+test("Pix de entrega persiste a expiração retornada e usa o total com taxa", async () => {
+  const pedido = (await criarPedido(cliente.id, randomUUID(), {
+    tipo: "ENTREGA", formaPagamento: "PIX", itens: [{ productId: "ovo-coberto", quantity: 1 }],
+    endereco: { postalCode: "69000000", street: "Rua teste", number: "1", neighborhood: "Bairro", city: "Manaus", state: "AM" },
+  })).pedido;
+  const raw = external(pedido);
+  raw.total_amount = "3.10";
+  raw.transactions.payments[0].amount = "3.10";
+  const expiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  raw.transactions.payments[0].date_of_expiration = expiry;
+  respond(raw);
+  await processPayment(cliente.id, pedido.id, pix, randomUUID());
+  const attempt = await prisma.tentativaPagamento.findFirstOrThrow({ where: { pedidoId: pedido.id } });
+  assert.equal(attempt.pixExpiraEm.toISOString(), expiry);
+  assert.equal(JSON.parse(calls[0].init.body).total_amount, "3.10");
+  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { pixExpiraEm: new Date(0) } });
+  const afterExpiry = await paymentView(cliente.id, pedido.id);
+  assert.equal(afterExpiry.tentativa.qrCode, null);
+  assert.equal(afterExpiry.tentativa.podeTentarNovamente, false);
+  assert.equal(afterExpiry.pedido.statusPagamento, "PENDENTE");
+});
+test("cancelamento do Pix só libera nova tentativa após consulta autoritativa", async () => {
+  const pedido = await order();
+  respond(external(pedido));
+  await processPayment(cliente.id, pedido.id, pix, randomUUID());
+  const attempt = await prisma.tentativaPagamento.findFirstOrThrow({ where: { pedidoId: pedido.id } });
+  let remoteClosed = false;
+  fetch.mock.mockImplementation(async (url, init) => {
+    calls.push({ url, init });
+    if (url.endsWith("/cancel")) return Response.json(external(pedido, "canceled", "canceled"));
+    return Response.json(remoteClosed ? external(pedido, "canceled", "expired") : external(pedido));
+  });
+  const pending = await cancelPix(cliente.id, pedido.id);
+  assert.equal(pending.pedido.statusPagamento, "PENDENTE");
+  assert.equal(pending.tentativa.podeTentarNovamente, false);
+  remoteClosed = true;
+  const closed = await cancelPix(cliente.id, pedido.id);
+  assert.equal(closed.pedido.statusPagamento, "CANCELADO");
+  assert.equal(closed.tentativa.podeTentarNovamente, true);
+  assert.equal(await prisma.tentativaPagamento.count({ where: { pedidoId: pedido.id } }), 1);
+  const cancels = calls.filter(call => call.url.endsWith("/cancel"));
+  assert.equal(cancels.length, 2);
+  assert.ok(cancels.every(call => call.init.headers["X-Idempotency-Key"] === attempt.id));
+  assert.equal(calls.filter(call => call.url.endsWith("/v1/orders")).length, 1);
+});
+test("cartão histórico recusa nova cobrança sem enviar ou persistir dados sensíveis", async () => {
   const pedido = await order("CARTAO");
   respond(external(pedido, "processed", "accredited"));
-  const view = await processPayment(cliente.id, pedido.id, card, randomUUID());
-  assert.equal(view.pedido.statusPagamento, "APROVADO");
+  await assert.rejects(processPayment(cliente.id, pedido.id, card, randomUUID()), { code: "CARTAO_INDISPONIVEL" });
+  const view = await paymentView(cliente.id, pedido.id);
   const rows = await prisma.tentativaPagamento.findMany();
   for (const secret of ["mock_card_token", "test@testuser.com", "12345678909", "mock-private"]) {
     assert.equal(JSON.stringify(rows).includes(secret), false);
     assert.equal(JSON.stringify(view).includes(secret), false);
   }
-  const method = JSON.parse(calls[0].init.body).transactions.payments[0].payment_method;
-  assert.deepEqual(Object.keys(method).sort(), ["id", "installments", "token", "type"]);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(rows, []);
 });
 test("HTTP 402 com Order recusada preserva referência e permite nova tentativa", async () => {
-  const pedido = await order("CARTAO");
+  const pedido = await order();
   respond(external(pedido, "failed", "failed"), 402);
-  const view = await processPayment(cliente.id, pedido.id, card, randomUUID());
+  const view = await processPayment(cliente.id, pedido.id, pix, randomUUID());
   assert.equal(view.pedido.statusPagamento, "RECUSADO");
   assert.equal(view.tentativa.podeTentarNovamente, true);
   const next = { ...external(pedido, "processed", "accredited"), id: "ORD01JP84C939T20S0P1DN382FQ7K" };
   respond(next);
-  assert.equal((await processPayment(cliente.id, pedido.id, card, randomUUID())).pedido.statusPagamento, "APROVADO");
+  assert.equal((await processPayment(cliente.id, pedido.id, pix, randomUUID())).pedido.statusPagamento, "APROVADO");
   assert.equal(await prisma.tentativaPagamento.count(), 2);
 });
 test("timeout conserva chave; retry repete o mesmo payload sem nova tentativa", async () => {
@@ -195,6 +242,9 @@ test("reload consulta Order conhecida e reconcilia aprovação sem novo POST", a
   respond(external(pedido));
   await processPayment(cliente.id, pedido.id, pix, randomUUID());
   respond(external(pedido, "processed", "accredited"));
+  assert.equal((await processPayment(cliente.id, pedido.id)).pedido.statusPagamento, "PENDENTE");
+  assert.equal(calls.length, 1);
+  await prisma.tentativaPagamento.updateMany({ where: { pedidoId: pedido.id }, data: { reconciliadaEm: new Date(Date.now() - 61000) } });
   const view = await processPayment(cliente.id, pedido.id);
   assert.equal(view.pedido.statusPagamento, "APROVADO");
   assert.equal(calls.length, 2);
@@ -205,6 +255,7 @@ test("resposta perdida recuperada por busca oficial sem persistir payload", asyn
   const pedido = await order();
   await processPayment(cliente.id, pedido.id, pix, randomUUID());
   await unlock(pedido.id);
+  await prisma.tentativaPagamento.updateMany({ where: { pedidoId: pedido.id }, data: { reconciliadaEm: new Date(Date.now() - 61000) } });
   fetch.mock.mockImplementation(async (url, init) => {
     calls.push({ url, init });
     return Response.json(url.includes("?") ? { data: [external(pedido)] } : external(pedido));
@@ -218,6 +269,7 @@ test("busca vazia após timeout não libera nova cobrança", async () => {
   const pedido = await order();
   await processPayment(cliente.id, pedido.id, pix, randomUUID());
   await unlock(pedido.id);
+  await prisma.tentativaPagamento.updateMany({ where: { pedidoId: pedido.id }, data: { reconciliadaEm: new Date(Date.now() - 61000) } });
   respond({ data: [] });
   const view = await processPayment(cliente.id, pedido.id);
   assert.equal(view.tentativa.podeTentarNovamente, false);

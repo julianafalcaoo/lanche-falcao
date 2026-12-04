@@ -1,8 +1,11 @@
-export interface CurrentCustomer { nome: string; telefone: string }
+import { MENSAGEM_CELULAR_INVALIDO } from "@/lib/telefone";
+
+export interface CurrentCustomer { nome: string; telefone: string; checkoutScope: string }
 
 const messages: Record<string, string> = {
   NOME_INVALIDO: "Informe um nome de até 100 caracteres.",
-  TELEFONE_INVALIDO: "Confira o celular e o DDD informado.",
+  TELEFONE_INVALIDO: MENSAGEM_CELULAR_INVALIDO,
+  PROVEDOR_INDISPONIVEL: "Não foi possível continuar agora. Tente novamente mais tarde.",
   CODIGO_INVALIDO: "Digite os quatro números do código recebido.",
   CODIGO_INCORRETO: "Código incorreto. Confira o SMS e tente novamente.",
   CODIGO_EXPIRADO: "O código expirou. Solicite um novo código.",
@@ -40,10 +43,11 @@ export async function customerRequest(path: string, body?: object, signal?: Abor
 export async function loadCustomer(signal?: AbortSignal): Promise<CurrentCustomer | null> {
   const data = await customerRequest("me", undefined, signal);
   if (data === null) return null;
-  if (data?.autenticado !== true || typeof data.cliente?.nome !== "string" || typeof data.cliente?.telefone !== "string") {
+  if (data?.autenticado !== true || typeof data.cliente?.nome !== "string" || typeof data.cliente?.telefone !== "string" ||
+      typeof data.checkoutScope !== "string" || !/^[a-f0-9]{64}$/.test(data.checkoutScope)) {
     throw new CustomerApiError("INDISPONIVEL");
   }
-  return { nome: data.cliente.nome, telefone: data.cliente.telefone };
+  return { nome: data.cliente.nome, telefone: data.cliente.telefone, checkoutScope: data.checkoutScope };
 }
 
 export function formatCellphone(value: string) {

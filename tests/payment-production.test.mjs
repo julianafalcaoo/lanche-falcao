@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { randomUUID, createHmac } from "node:crypto";
+import { randomUUID, createHmac, createHash } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import { paymentMemory } from "./support/payment-memory.mjs";
+import { usePaymentFixture } from "./support/payment-config.mjs";
 
 // Não lê .env, não conecta banco, não envia SMS e não permite rede externa.
 process.env.DATABASE_URL = "postgresql://127.0.0.1:1/production_unit";
 const { prisma } = await import("../src/lib/prisma.ts");
-const { paymentConfig, paymentEnvironment } = await import("../src/server/mercado-pago/config.ts");
+const { paymentConfig, paymentEnvironment, paymentCreationConfig } = await import("../src/server/mercado-pago/config.ts");
 const { parsePayment } = await import("../src/server/mercado-pago/validation.ts");
 const { sandboxPixInput, sandboxCardEmail } = await import("../src/server/mercado-pago/sandbox.ts");
 const { normalizeOrder } = await import("../src/server/mercado-pago/client.ts");
@@ -23,7 +24,7 @@ const { products } = await import("../src/data/menu.ts");
 const privateKey = "APP_USR-unit-private-not-a-real-credential";
 const publicKey = "APP_USR-unit-public-not-a-real-credential";
 const payer = { email: "comprador@dominio.com.br" };
-let memory, pedido, calls, response;
+let memory, pedido, calls, response, setMode;
 const orderId = "ORDproduction000000000001";
 function remote(status = "processing", status_detail = "in_process", method = "pix") {
   // Contrato de Orders Pix: live_mode não é garantido. Não inventar esse campo.
@@ -33,6 +34,7 @@ function remote(status = "processing", status_detail = "in_process", method = "p
       payment_method: { id: method, type: method === "pix" ? "bank_transfer" : "credit_card" } }] } };
 }
 beforeEach(t => {
+  setMode = usePaymentFixture(t, "production", privateKey, publicKey);
   for (const [key, value] of Object.entries({ MERCADO_PAGO_AMBIENTE: "production", MERCADO_PAGO_ACCESS_TOKEN: privateKey,
     MERCADO_PAGO_PUBLIC_KEY: publicKey, MERCADO_PAGO_WEBHOOK_SECRET: "production-unit-secret" })) {
     const previous = process.env[key]; process.env[key] = value;
@@ -69,6 +71,68 @@ test("ambiente explícito e credenciais inválidas falham sem rede ou vazamento"
   assert.equal(calls.length, 0);
 });
 
+test("cobrança produtiva requer deploy, par aprovado e autorização expressa", () => {
+  process.env.VERCEL = "";
+  assert.throws(paymentConfig, { code: "PAGAMENTO_CONFIGURACAO" });
+  setMode("production");
+  process.env.MERCADO_PAGO_CREDENTIAL_PAIR_SHA256 = "0".repeat(64);
+  assert.throws(paymentConfig, { code: "PAGAMENTO_CONFIGURACAO" });
+  setMode("production");
+  process.env.MERCADO_PAGO_PRODUCTION_CHARGES_ENABLED = "false";
+  assert.equal(paymentConfig().environment, "production");
+  assert.throws(paymentCreationConfig, { code: "PAGAMENTO_CONFIGURACAO" });
+  assert.equal(calls.length, 0);
+});
+
+test("demonstração aceita apenas Preview de teste com par aprovado e banco vinculado", async t => {
+  const extras = ["MERCADO_PAGO_ACADEMIC_DEMO", "MERCADO_PAGO_DEMO_DATABASE_SHA256", "DATABASE_URL", "DIRECT_URL"];
+  const saved = extras.map(name => [name, process.env[name]]);
+  t.after(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  setMode("test");
+  Object.assign(process.env, {
+    MERCADO_PAGO_ACADEMIC_DEMO: "true",
+    VERCEL: "1",
+    VERCEL_ENV: "preview",
+    MERCADO_PAGO_PRODUCTION_CHARGES_ENABLED: "false",
+    DATABASE_URL: "postgresql://fixture@academico-pooler.example.test/falcao?sslmode=require",
+    DIRECT_URL: "postgresql://fixture@academico.example.test/falcao?sslmode=require",
+    MERCADO_PAGO_DEMO_DATABASE_SHA256: createHash("sha256").update(JSON.stringify(["academico.example.test", "5432", "/falcao"])).digest("hex"),
+  });
+  assert.equal(paymentCreationConfig().environment, "test");
+  const approved = { ...remote("processed", "accredited"), live_mode: false };
+  assert.equal(normalizeOrder(approved, pedido).localStatus, "APROVADO");
+  assert.throws(() => normalizeOrder({ ...approved, live_mode: true }, pedido), { code: "RESPOSTA_INVALIDA" });
+  for (const [name, value] of Object.entries({
+    VERCEL_ENV: "production",
+    VERCEL: "",
+    MERCADO_PAGO_AMBIENTE: "production",
+    MERCADO_PAGO_CREDENTIAL_PAIR_SHA256: "0".repeat(64),
+    MERCADO_PAGO_PRODUCTION_CHARGES_ENABLED: "true",
+    DATABASE_URL: "postgresql://fixture@outro.example.test/falcao?sslmode=require",
+    DIRECT_URL: "postgresql://fixture@academico.example.test/outro?sslmode=require",
+  })) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    assert.throws(paymentCreationConfig, { code: "PAGAMENTO_CONFIGURACAO" });
+    process.env[name] = previous;
+  }
+  assert.equal(calls.length, 0);
+
+  response = approved;
+  const paid = await processPayment(pedido.clienteId, pedido.id, { iniciarPix: true }, randomUUID());
+  assert.equal(paid.pedido.statusPagamento, "APROVADO");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(JSON.parse(calls[0].init.body).payer.email, "test_user_br@testuser.com");
+  await processPayment(pedido.clienteId, pedido.id, { iniciarPix: true }, randomUUID());
+  assert.equal(calls.filter(call => call.init.method === "POST").length, 1);
+});
+
 test("pagador real é obrigatório; fixtures só funcionam em test", () => {
   assert.deepEqual(parsePayment({ payer }, "PIX"), { payer });
   for (const email of [undefined, "", "sem-email", "a@testuser.com", "a@example.com", "a@b.com\r\nX: y"]) {
@@ -76,7 +140,7 @@ test("pagador real é obrigatório; fixtures só funcionam em test", () => {
   }
   assert.throws(() => parsePayment({ payer: { ...payer, first_name: "APRO" } }, "PIX"), { status: 422 });
   assert.throws(sandboxPixInput, { status: 422 }); assert.throws(sandboxCardEmail, { status: 422 });
-  process.env.MERCADO_PAGO_AMBIENTE = "test";
+  setMode("test");
   assert.equal(sandboxPixInput().payer.first_name, "APRO");
   assert.equal(sandboxCardEmail(), "test@testuser.com");
   assert.throws(() => parsePayment({ payer }, "PIX"), { status: 422 });
@@ -100,7 +164,7 @@ test("cartão mantém exatamente a validação anterior de live_mode em ambos os
   const cardOrder = { ...pedido, formaPagamento: "CARTAO" };
   const approved = remote("processed", "accredited", "visa");
   for (const environment of ["test", "production"]) {
-    process.env.MERCADO_PAGO_AMBIENTE = environment;
+    setMode(environment);
     for (const live_mode of [undefined, null, false, true, "true", "false", 0, 1]) {
       const previousRuleAccepts = environment === "production" ? live_mode === true : live_mode === undefined || live_mode === false;
       const normalize = () => normalizeOrder({ ...approved, live_mode }, cardOrder);
@@ -136,7 +200,7 @@ test("resposta Pix perdida recupera por busca e GET sem live_mode, sem segunda c
   assert.equal(pending.tentativa.podeTentarNovamente, false);
   const attempt = memory.rows("tentativaPagamento")[0];
   assert.equal(attempt.orderId, null);
-  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { bloqueadaAte: null } });
+  await prisma.tentativaPagamento.update({ where: { id: attempt.id }, data: { bloqueadaAte: null, reconciliadaEm: new Date(0) } });
   const recovered = await processPayment(pedido.clienteId, pedido.id);
   assert.equal(recovered.pedido.statusPagamento, "APROVADO");
   assert.equal(recovered.pedido.liberadoParaPreparo, true);
@@ -147,7 +211,7 @@ test("resposta Pix perdida recupera por busca e GET sem live_mode, sem segunda c
 
 for (const environment of ["test", "production"]) {
   test(`Pix ${environment} sem live_mode: pendente com QR, idempotência e consulta até aprovação`, async () => {
-    process.env.MERCADO_PAGO_AMBIENTE = environment;
+    setMode(environment);
     const input = { payer: environment === "test" ? { email: "test@testuser.com" } : payer };
     response = remote("action_required", "waiting_transfer");
     response.transactions.payments[0].payment_method.qr_code = "unit-pix-code-from-mocked-provider";
@@ -159,6 +223,7 @@ for (const environment of ["test", "production"]) {
     assert.equal(pending.tentativa.podeTentarNovamente, false);
     await Promise.all([processPayment(pedido.clienteId, pedido.id, input, key), processPayment(pedido.clienteId, pedido.id, input, randomUUID())]);
     response = remote("processed", "accredited");
+    await prisma.tentativaPagamento.updateMany({ where: { pedidoId: pedido.id }, data: { reconciliadaEm: new Date(0) } });
     const approved = await processPayment(pedido.clienteId, pedido.id);
     assert.equal(approved.pedido.statusPagamento, "APROVADO");
     assert.equal(approved.pedido.liberadoParaPreparo, true);
@@ -166,7 +231,7 @@ for (const environment of ["test", "production"]) {
     assert.equal(calls.filter(call => call.init.method === "POST").length, 1);
   });
   test(`worker Pix ${environment} recupera Order assíncrona sem live_mode sem criar cobrança`, async () => {
-    process.env.MERCADO_PAGO_AMBIENTE = environment;
+    setMode(environment);
     const input = { payer: environment === "test" ? { email: "test@testuser.com" } : payer };
     response = { ...remote(), transactions: undefined };
     await processPayment(pedido.clienteId, pedido.id, input, randomUUID());
@@ -247,6 +312,7 @@ test("cartão anterior continua reconciliável sem nova cobrança", async () => 
     pedidoId: pedido.id, orderId, statusLocal: "PENDENTE", metodoExterno: "visa", tipoMetodoExterno: "credit_card",
   } });
   response = remote("processed", "accredited", "visa");
+  await prisma.tentativaPagamento.updateMany({ where: { pedidoId: pedido.id }, data: { reconciliadaEm: new Date(0) } });
   const result = await processPayment(pedido.clienteId, pedido.id);
   assert.equal(result.pedido.statusPagamento, "APROVADO");
   assert.equal(memory.rows("tentativaPagamento").length, 1);
@@ -254,7 +320,7 @@ test("cartão anterior continua reconciliável sem nova cobrança", async () => 
   assert.equal(calls[0].init.method, undefined);
 });
 
-test("pedido em dinheiro usa subtotal, valida troco e mantém a chave sem depender da coluna de taxa", async t => {
+test("pedido em dinheiro usa subtotal na retirada, persiste taxa zero, valida troco e mantém a chave", async t => {
   const product = products[0];
   const clienteId = randomUUID();
   const key = randomUUID();
@@ -265,12 +331,12 @@ test("pedido em dinheiro usa subtotal, valida troco e mantém a chave sem depend
   const find = prisma.pedido.findUnique;
   const create = prisma.pedido.create;
   prisma.pedido.findUnique = async ({ select }) => {
-    assert.equal(Object.hasOwn(select, "taxaEntregaCentavos"), false);
+    assert.equal(select.taxaEntregaCentavos, true);
     return saved ?? null;
   };
   prisma.pedido.create = async ({ data, select }) => {
-    assert.equal(Object.hasOwn(select, "taxaEntregaCentavos"), false);
-    assert.equal(Object.hasOwn(data, "taxaEntregaCentavos"), false);
+    assert.equal(select.taxaEntregaCentavos, true);
+    assert.equal(data.taxaEntregaCentavos, 0);
     assert.equal(data.totalCentavos, data.subtotalCentavos);
     assert.equal(saved, undefined);
     saved = { ...data, id: randomUUID(), itens: data.itens.create };
@@ -357,8 +423,10 @@ test("configuração pública não expõe token nem inventa pagador em produçã
 
 test("pedido criado, recusado, estornado ou contestado não autoriza preparo", () => {
   for (const method of [null, "PIX", "CARTAO", "DINHEIRO"]) {
-    for (const status of [null, "PENDENTE", "RECUSADO", "CANCELADO", "ESTORNADO", "ESTORNADO_PARCIAL", "CONTESTADO"]) assert.equal(canPrepare(method, status), false);
+    for (const status of [null, "PENDENTE", "RECUSADO", "CANCELADO", "ESTORNADO", "ESTORNADO_PARCIAL", "CONTESTADO"]) {
+      assert.equal(canPrepare(method, status), method === "DINHEIRO" && status === "PENDENTE");
+    }
   }
   assert.equal(canPrepare("PIX", "APROVADO"), true); assert.equal(canPrepare("CARTAO", "APROVADO"), true);
-  assert.equal(canPrepare("DINHEIRO", "APROVADO"), false);
+  assert.equal(canPrepare("DINHEIRO", "APROVADO"), true);
 });

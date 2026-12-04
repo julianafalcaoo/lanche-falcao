@@ -1,4 +1,4 @@
-﻿import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
 const customer = { nome: "Maria Teste", telefone: "+5592999999999" };
 const draft = { orderType: "pickup", address: { postalCode: "", street: "", number: "", neighborhood: "", city: "", state: "", complement: "", reference: "" } };
@@ -24,7 +24,7 @@ async function setup(page: Page, logged = false, seedDraft = draft) {
     requests.push({ path, body });
     if (path === "me") {
       await pauseSession;
-      return route.fulfill({ status: sessionError ? 503 : authenticated ? 200 : 401, json: sessionError ? {} : authenticated ? { autenticado: true, cliente: customer } : { autenticado: false } });
+      return route.fulfill({ status: sessionError ? 503 : authenticated ? 200 : 401, json: sessionError ? {} : authenticated ? { autenticado: true, checkoutScope: "a".repeat(64), cliente: customer } : { autenticado: false } });
     }
     if (path === "otp/solicitar") {
       await pauseSend;
@@ -108,6 +108,7 @@ test("valida campos, bloqueia clique duplicado e mantém contrato e foco OTP", a
   release();
   const otp = page.getByLabel("Código de 4 dígitos");
   await expect(otp).toBeFocused();
+  await expect(page.getByText("O código é válido por 5 minutos.", { exact: true })).toBeVisible();
   expect(api.requests.find((r) => r.path === "otp/solicitar")?.body).toEqual({ nome: "Maria", telefone: "(92) 99999-9999" });
   await otp.fill("ab12"); await expect(otp).toHaveValue("12");
   await page.getByRole("button", { name: "Confirmar código" }).click();
@@ -152,7 +153,11 @@ test("OTP correto consulta me, preserva carrinho/draft, refresh e logout", async
   expect(api.requests.filter((r) => r.path === "otp/verificar")).toHaveLength(1);
   const verification = api.requests.find((r) => r.path === "otp/verificar")!;
   expect(Object.keys(verification.body).sort()).toEqual(["codigo", "desafioId"]);
-  expect(await storage(page)).toEqual(before);
+  const afterLogin = await storage(page);
+  expect(afterLogin.local).toEqual(before.local);
+  expect(JSON.parse(afterLogin.session["lanche-falcao:checkout"])).toEqual({
+    ...JSON.parse(before.session["lanche-falcao:checkout"]), owner: "a".repeat(64),
+  });
   await page.reload();
   await expect(page.getByText("Pedido para Maria Teste")).toBeVisible();
   await expect(page.getByLabel("Nome", { exact: true })).toHaveCount(0);
@@ -161,7 +166,9 @@ test("OTP correto consulta me, preserva carrinho/draft, refresh e logout", async
   await expect(page.getByText("Pedido para Maria Teste")).toBeVisible();
   await page.getByRole("button", { name: "Sair", exact: true }).click();
   await expect(page.getByLabel("Nome", { exact: true })).toBeVisible();
-  expect(await storage(page)).toEqual(before);
+  await expect.poll(async () => JSON.parse((await storage(page)).session["lanche-falcao:checkout"]))
+    .toMatchObject({ owner: null, orderType: null, formaPagamento: null });
+  expect((await storage(page)).local).toEqual(before.local);
 });
 
 test("autenticado valida Entrega e preserva endereço no refresh", async ({ page }) => {
@@ -275,7 +282,8 @@ for (const width of [320, 375, 430, 768, 1024, 1440]) {
     await expect(page.getByRole("radio", { name: "Dinheiro", exact: true })).toBeChecked();
     await expect(page.getByRole("radio", { name: "Sim", exact: true })).toBeChecked();
     await expect(amount).toHaveValue("20,00");
-    for (const method of ["PIX", "Cartão"]) {
+    await expect(page.getByRole("radio", { name: "Cartão", exact: true })).toBeDisabled();
+    for (const method of ["PIX"]) {
       await amount.fill("inválido");
       await submit.click();
       await page.getByRole("radio", { name: method, exact: true }).check();
@@ -298,6 +306,7 @@ for (const width of [320, 375, 430, 768, 1024, 1440]) {
 test("draft ignora pagamento corrompido e dados de troco não aplicáveis", async ({ page }) => {
   await setup(page, true);
   await page.goto("/checkout");
+  await expect(page.getByRole("button", { name: "Finalizar pedido" })).toBeEnabled();
   for (const payment of [
     { formaPagamento: "BOLETO", precisaTroco: true, trocoValor: "20,00" },
     { formaPagamento: "DINHEIRO", precisaTroco: "sim", trocoValor: "20,00" },
@@ -307,10 +316,12 @@ test("draft ignora pagamento corrompido e dados de troco não aplicáveis", asyn
       sessionStorage.setItem("lanche-falcao:checkout", JSON.stringify({ ...saved, ...payment }));
     }, payment);
     await page.reload();
+    await expect(page.getByRole("button", { name: "Finalizar pedido" })).toBeEnabled();
     await expect(page.locator('input[name="formaPagamento"]:checked')).toHaveCount(0);
   }
   await page.evaluate(() => sessionStorage.setItem("lanche-falcao:checkout", "{quebrado"));
   await page.reload();
+  await expect(page.getByRole("button", { name: "Finalizar pedido" })).toBeEnabled();
   await expect(page.locator('input[name="formaPagamento"]:checked')).toHaveCount(0);
   await expect(page.locator('input[name="orderType"]:checked')).toHaveCount(0);
 });

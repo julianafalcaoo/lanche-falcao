@@ -1,5 +1,5 @@
 import "server-only";
-import { normalizarTelefoneBrasileiro } from "../../lib/telefone.ts";
+import { MENSAGEM_CELULAR_INVALIDO, normalizarTelefoneBrasileiro } from "../../lib/telefone.ts";
 
 const errors = {
   CONFIGURACAO_OTP_INVALIDA: [503, "Serviço de SMS não configurado corretamente."],
@@ -12,7 +12,7 @@ const errors = {
   TENTATIVAS_ESGOTADAS: [429, "Limite de tentativas deste código atingido."],
   DESAFIO_INVALIDO: [404, "Desafio de verificação inválido."],
   VERIFICACAO_RECUSADA: [422, "Não foi possível validar este código."],
-  TELEFONE_INVALIDO: [422, "Informe um telefone brasileiro válido com DDD."],
+  TELEFONE_INVALIDO: [422, MENSAGEM_CELULAR_INVALIDO],
   TELEFONE_NAO_PERMITIDO: [403, "Telefone não autorizado neste ambiente de testes."],
   PIN_ID_INVALIDO: [400, "Informe um pinId válido."],
   CODIGO_INVALIDO: [400, "Informe o código como texto com exatamente quatro dígitos."],

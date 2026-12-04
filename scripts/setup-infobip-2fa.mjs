@@ -19,7 +19,7 @@ const applicationConfig = {
 const messageConfig = {
   pinType: "NUMERIC",
   pinLength: 4,
-  messageText: "Seu codigo de verificacao do Lanche Falcao e {{pin}}",
+  messageText: "Seu codigo de verificacao do Lanche Falcao e {{pin}}. Valido por 5 minutos.",
   senderId: "ServiceSMS",
 };
 

@@ -1,4 +1,6 @@
 import "server-only";
+import { deliveryFeeCents } from "../../lib/delivery.ts";
+import { canRetryPayment } from "../mercado-pago/states.ts";
 import { createHash } from "node:crypto";
 import { products } from "../../data/menu.ts";
 import { prisma } from "../../lib/prisma.ts";
@@ -6,8 +8,8 @@ import type { Prisma } from "../../generated/prisma/client.ts";
 import { PedidoError, isUuid, parsePaymentSelection, parsePedido } from "./validation.ts";
 import { canPrepare } from "../mercado-pago/states.ts";
 
-const select = {
-  id: true, tipo: true, status: true, subtotalCentavos: true, totalCentavos: true,
+export const orderSelect = {
+  id: true, tipo: true, status: true, subtotalCentavos: true, totalCentavos: true, taxaEntregaCentavos: true,
   formaPagamento: true, statusPagamento: true, precisaTroco: true, trocoParaCentavos: true,
   criadoEm: true, atualizadoEm: true,
   entregaCep: true, entregaRua: true, entregaNumero: true, entregaBairro: true,
@@ -16,6 +18,7 @@ const select = {
     produtoId: true, nomeProduto: true, precoUnitarioCentavos: true, quantidade: true, subtotalCentavos: true,
   } },
 } satisfies Prisma.PedidoSelect;
+const select = orderSelect;
 type StoredPedido = Prisma.PedidoGetPayload<{ select: typeof select }>;
 function publicPedido(pedido: StoredPedido) {
   return {
@@ -23,7 +26,7 @@ function publicPedido(pedido: StoredPedido) {
     formaPagamento: pedido.formaPagamento, statusPagamento: pedido.statusPagamento,
     liberadoParaPreparo: canPrepare(pedido.formaPagamento, pedido.statusPagamento),
     precisaTroco: pedido.precisaTroco, trocoParaCentavos: pedido.trocoParaCentavos,
-    subtotalCentavos: pedido.subtotalCentavos, totalCentavos: pedido.totalCentavos,
+    subtotalCentavos: pedido.subtotalCentavos, taxaEntregaCentavos: pedido.taxaEntregaCentavos, totalCentavos: pedido.totalCentavos,
     criadoEm: pedido.criadoEm, atualizadoEm: pedido.atualizadoEm, itens: pedido.itens,
     ...(pedido.tipo === "ENTREGA" ? { endereco: {
       postalCode: pedido.entregaCep, street: pedido.entregaRua, number: pedido.entregaNumero,
@@ -51,13 +54,15 @@ export async function criarPedido(clienteId: string, key: string, body: unknown)
     return { produtoId: product.id, nomeProduto: product.name, precoUnitarioCentavos: product.priceInCents, quantidade: item.quantity, subtotalCentavos: subtotal };
   });
   const subtotalCentavos = itens.reduce((sum, item) => sum + item.subtotalCentavos, 0);
-  if (!Number.isSafeInteger(subtotalCentavos) || subtotalCentavos > 2147483647) throw new PedidoError("VALOR_INVALIDO", 422, "O valor do pedido excede o limite permitido.");
+  const taxaEntregaCentavos = deliveryFeeCents(input.tipo === "ENTREGA");
+  const totalCentavos = subtotalCentavos + taxaEntregaCentavos;
+  if (!Number.isSafeInteger(totalCentavos) || totalCentavos > 2147483647) throw new PedidoError("VALOR_INVALIDO", 422, "O valor do pedido excede o limite permitido.");
   const endereco = input.endereco;
-  if (input.precisaTroco && input.trocoParaCentavos! < subtotalCentavos) throw new PedidoError("TROCO_INSUFICIENTE", 422, "O valor para troco deve ser maior ou igual ao total do pedido.");
+  if (input.precisaTroco && input.trocoParaCentavos! < totalCentavos) throw new PedidoError("TROCO_INSUFICIENTE", 422, "O valor para troco deve ser maior ou igual ao total do pedido.");
   try {
     const pedido = await prisma.$transaction(async (tx) => tx.pedido.create({
       data: {
-        clienteId, tipo: input.tipo, status: "PEDIDO_RECEBIDO", subtotalCentavos, totalCentavos: subtotalCentavos,
+        clienteId, tipo: input.tipo, status: "PEDIDO_RECEBIDO", subtotalCentavos, taxaEntregaCentavos, totalCentavos,
         formaPagamento: input.formaPagamento, statusPagamento: "PENDENTE",
         precisaTroco: input.precisaTroco, trocoParaCentavos: input.trocoParaCentavos,
         chaveIdempotencia: key, requisicaoHash: hash,
@@ -86,17 +91,18 @@ export async function alterarPagamento(clienteId: string, id: string, body: unkn
     const pedido = await tx.pedido.findFirst({ where: { id, clienteId }, select });
     if (!pedido) throw new PedidoError("PEDIDO_NAO_ENCONTRADO", 404, "Pedido não encontrado.");
     const payment = parsePaymentSelection(body);
-    const attempt = await tx.tentativaPagamento.findFirst({ where: { pedidoId: id }, select: { id: true } });
-    if (pedido.status !== "PEDIDO_RECEBIDO" || pedido.statusPagamento !== "PENDENTE" || attempt) {
+    const attempts = await tx.tentativaPagamento.findMany({ where: { pedidoId: id }, select: { encerrada: true, statusLocal: true } });
+    if (pedido.status !== "PEDIDO_RECEBIDO" || !["PENDENTE", "RECUSADO", "CANCELADO"].includes(pedido.statusPagamento) ||
+        attempts.some(attempt => !canRetryPayment(attempt))) {
       throw new PedidoError("TROCA_PAGAMENTO_BLOQUEADA", 409, "Já existe um pagamento para este pedido. Consulte a situação antes de continuar.");
     }
-    if (payment.formaPagamento === "CARTAO" && process.env.MERCADO_PAGO_AMBIENTE?.trim() !== "test") {
-      throw new PedidoError("CARTAO_INDISPONIVEL", 503, "Cartão.");
+    if (payment.formaPagamento === "CARTAO") {
+      throw new PedidoError("CARTAO_INDISPONIVEL", 503, "Cartão temporariamente indisponível.");
     }
     if (payment.trocoParaCentavos !== null && payment.trocoParaCentavos < pedido.totalCentavos) {
       throw new PedidoError("TROCO_INSUFICIENTE", 422, "O valor para troco deve ser maior ou igual ao total do pedido.");
     }
-    return publicPedido(await tx.pedido.update({ where: { id }, data: payment, select }));
+    return publicPedido(await tx.pedido.update({ where: { id }, data: { ...payment, statusPagamento: "PENDENTE" }, select }));
   });
 }
 

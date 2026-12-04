@@ -1,3 +1,4 @@
+import { usePaymentFixture } from "./support/payment-config.mjs";
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -8,6 +9,7 @@ const { solicitarDesafio }=await import("../src/server/auth/service.ts");
 const { prisma }=await import("../src/lib/prisma.ts");
 const { GET, POST }=await import("../src/app/api/interno/pagamentos/reconciliar/route.ts");
 const { sessionCookie, sessionCookieName }=await import("../src/server/auth/session.ts");
+const { protectMutation }=await import("../src/server/auth/http.ts");
 function env(t,key,value){const before=process.env[key];if(value===undefined) delete process.env[key];else process.env[key]=value;t.after(()=>{if(before===undefined)delete process.env[key];else process.env[key]=before;});}
 beforeEach(t=>{
   for(const key of ["VERCEL","DATABASE_POOL_MAX","INFOBIP_ALLOWED_PHONES","CRON_SECRET","MERCADO_PAGO_RECONCILIACAO_SECRET"])env(t,key,undefined);
@@ -15,6 +17,19 @@ beforeEach(t=>{
   t.mock.method(globalThis,"fetch",async()=>{throw new Error("Rede externa proibida");});
 });
 after(()=>prisma.$disconnect());
+test("origem local canonicalizada exige o host e cabeçalhos coerentes", t => {
+  env(t, "NODE_ENV", "development");
+  env(t, "HOMOLOGACAO_CHECKOUT_ORIGIN", "http://127.0.0.1:3106");
+  const req = (extra = {}) => new Request("http://localhost:3106/api/auth/otp/solicitar", {
+    method: "POST", headers: { origin: "http://127.0.0.1:3106", host: "127.0.0.1:3106", "content-type": "application/json", ...extra },
+  });
+  assert.doesNotThrow(() => protectMutation(req({ "x-forwarded-host": "127.0.0.1:3106", "x-forwarded-proto": "http", "x-forwarded-port": "3106" })));
+  for (const headers of [{ origin: "http://localhost:3106" }, { host: "localhost:3106" },
+    { "x-forwarded-host": "127.0.0.1:3106, outsider.invalid" }, { "x-forwarded-proto": "https" },
+    { "x-forwarded-port": "443" }, { forwarded: "host=outsider.invalid" }]) {
+    assert.throws(() => protectMutation(req(headers)), { code: "ORIGEM_INVALIDA" });
+  }
+});
 test("Node 24 padronizado e build não executa migrations",()=>{
   const pkg=JSON.parse(readFileSync("package.json","utf8"));
   assert.equal(pkg.engines.node,"24.x");assert.equal(readFileSync(".nvmrc","utf8").trim(),"24");
@@ -73,6 +88,7 @@ test("cron GET falha fechado, não aceita o segredo do POST",async t=>{
   assert.equal((await POST(new Request("https://app.invalid/api/cron",{method:"POST",headers:{authorization:"Bearer unit-cron"}}))).status,401);
 });
 test("cron GET e POST autenticados executam lote sem cache",async t=>{
+  usePaymentFixture(t, "test", "fake-private", "fake-public");
   env(t,"CRON_SECRET","unit-cron");env(t,"MERCADO_PAGO_RECONCILIACAO_SECRET","unit-post");
   env(t,"MERCADO_PAGO_ACCESS_TOKEN","fake-private");env(t,"MERCADO_PAGO_PUBLIC_KEY","fake-public");env(t,"MERCADO_PAGO_AMBIENTE","test");
   for(const model of ["tentativaPagamento","webhookOrder"]){const original=prisma[model].findMany;prisma[model].findMany=t.mock.fn(async()=>[]);t.after(()=>{prisma[model].findMany=original;});}

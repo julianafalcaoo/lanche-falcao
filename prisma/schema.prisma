@@ -44,8 +44,11 @@ model DesafioOtp {
   criadoEm  DateTime @default(now())
   expiraEm  DateTime
   consumidoEm DateTime?
+  tentativasIncorretas Int @default(0)
+  ordemEnvio BigInt @default(autoincrement())
 
   @@index([expiraEm])
+  @@index([telefone, ordemEnvio])
 }
 
 model Sessao {
@@ -73,6 +76,7 @@ enum StatusPedido {
   ENTREGUE
   PRONTO_PARA_RETIRADA
   RETIRADO
+  CANCELADO
 }
 
 enum FormaPagamento {
@@ -99,6 +103,7 @@ model Pedido {
   status             StatusPedido @default(PEDIDO_RECEBIDO)
   subtotalCentavos   Int
   totalCentavos      Int
+  taxaEntregaCentavos Int @default(0)
   formaPagamento     FormaPagamento?
   statusPagamento    StatusPagamento @default(PENDENTE)
   precisaTroco       Boolean?
@@ -115,11 +120,62 @@ model Pedido {
   entregaReferencia  String? @db.VarChar(200)
   criadoEm           DateTime @default(now())
   atualizadoEm       DateTime @default(now()) @updatedAt
+  pagamentoConfirmadoEm DateTime?
   itens              ItemPedido[]
   tentativasPagamento TentativaPagamento[]
+  alteracoes          AlteracaoPedido[]
+  recebimentoDinheiro RecebimentoDinheiro?
 
   @@unique([clienteId, chaveIdempotencia])
   @@index([clienteId, criadoEm(sort: Desc), id(sort: Desc)])
+}
+
+model Administrador {
+  id          String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  login       String @unique @db.VarChar(80)
+  senhaHash   String @db.VarChar(128)
+  ativo       Boolean @default(true)
+  sessoes     SessaoAdmin[]
+  alteracoes  AlteracaoPedido[]
+  recebimentos RecebimentoDinheiro[]
+}
+
+model SessaoAdmin {
+  tokenHash String @id @db.Char(64)
+  adminId   String @db.Uuid
+  admin     Administrador @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  expiraEm  DateTime
+  @@index([adminId])
+  @@index([expiraEm])
+}
+
+model LimiteAdmin {
+  chave String @id @db.VarChar(80)
+  quantidade Int
+  expiraEm DateTime
+}
+
+model AlteracaoPedido {
+  id       String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pedidoId String @db.Uuid
+  pedido   Pedido @relation(fields: [pedidoId], references: [id], onDelete: Restrict)
+  adminId  String @db.Uuid
+  admin    Administrador @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  anterior StatusPedido
+  novo     StatusPedido
+  criadoEm DateTime @default(now())
+  @@index([pedidoId, criadoEm])
+}
+
+model RecebimentoDinheiro {
+  pedidoId String @id @db.Uuid
+  pedido   Pedido @relation(fields: [pedidoId], references: [id], onDelete: Restrict)
+  adminId  String @db.Uuid
+  admin    Administrador @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  valorCentavos Int
+  anterior StatusPagamento
+  novo     StatusPagamento
+  criadoEm DateTime @default(now())
 }
 
 model TentativaPagamento {
@@ -136,6 +192,7 @@ model TentativaPagamento {
   metodoExterno      String? @db.VarChar(40)
   tipoMetodoExterno  String? @db.VarChar(40)
   reconciliadaEm     DateTime?
+  pixExpiraEm        DateTime?
   atualizadaNoProvedor String? @db.VarChar(40)
   encerrada          Boolean @default(false)
   envios             Int @default(0)

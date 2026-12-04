@@ -6,9 +6,12 @@ export function PaymentOptions({ payment, cardAvailable, onChange, error }: { pa
     <legend>Forma de pagamento</legend>
     <div className={styles.options}>
       {([{ value: "PIX", label: "PIX" }, { value: "DINHEIRO", label: "Dinheiro" }, { value: "CARTAO", label: "Cartão" }] as const).map(({ value, label }) => <label className={styles.option} key={value}>
-        <input type="radio" name="formaPagamento" value={value} checked={payment.formaPagamento === value} disabled={value === "CARTAO" && !cardAvailable} onChange={() => onChange({ formaPagamento: value, precisaTroco: false, trocoValor: "" })} />{value === "CARTAO" && !cardAvailable ? "Cartão " : label}
+        <input type="radio" name="formaPagamento" value={value} checked={payment.formaPagamento === value}
+          disabled={value === "CARTAO" && !cardAvailable} aria-describedby={value === "CARTAO" && !cardAvailable ? "card-unavailable" : undefined}
+          onChange={() => onChange({ formaPagamento: value, precisaTroco: false, trocoValor: "" })} />{label}
       </label>)}
     </div>
+    {!cardAvailable && <p id="card-unavailable" className={styles.hint}>Cartão temporariamente indisponível.</p>}
     {payment.formaPagamento === "PIX" && <p className={styles.hint}>Ao finalizar, use o QR Code ou o código Pix para pagar.</p>}
     {cardAvailable && payment.formaPagamento === "CARTAO" && <p className={styles.hint}>Ao finalizar, informe seu cartão no formulário de pagamento.</p>}
     {payment.formaPagamento === "DINHEIRO" && <>

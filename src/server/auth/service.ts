@@ -7,6 +7,9 @@ import { newToken, tokenHash, SESSION_SECONDS } from "./session.ts";
 import { assertOtpAccess } from "./otp-access.ts";
 import { reserveOtpQuota } from "./otp-rate-limit.ts";
 
+const MAX_WRONG_PINS = 5;
+const OTP_VALIDITY_MS = 5 * 60 * 1000;
+
 export class AuthError extends Error {
   readonly status: number;
   readonly code: string;
@@ -25,10 +28,25 @@ export async function solicitarDesafio(nome: unknown, value: unknown, request?: 
   if (!telefone) throw new OtpError("TELEFONE_INVALIDO");
   assertOtpAccess(telefone);
   await reserveOtpQuota(telefone, request);
-  const expiraEm = new Date(Date.now() + 5 * 60 * 1000);
+  const [{ ordemEnvio }] = await prisma.$queryRaw<{ ordemEnvio: bigint }[]>`
+    SELECT nextval(pg_get_serial_sequence('"DesafioOtp"', 'ordemEnvio')) AS "ordemEnvio"`;
   const { pinId } = await solicitarOtp(telefone);
+  const criadoEm = new Date();
+  const expiraEm = new Date(criadoEm.getTime() + OTP_VALIDITY_MS);
   const desafioId = randomBytes(32).toString("hex");
-  await prisma.desafioOtp.create({ data: { id: desafioId, nome: nome.trim(), telefone, pinId, expiraEm } });
+  await prisma.$transaction(async tx => {
+    // Serializa publicações do mesmo telefone sem manter lock durante o envio.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${telefone}, 0))::text`;
+    const newer = await tx.desafioOtp.findFirst({
+      where: { telefone, ordemEnvio: { gt: ordemEnvio } }, select: { id: true },
+    });
+    if (newer) throw new AuthError("DESAFIO_INDISPONIVEL", 409, "Um código mais recente já foi solicitado.");
+    await tx.desafioOtp.updateMany({
+      where: { telefone, estado: { in: ["PENDENTE", "PROCESSANDO"] } },
+      data: { estado: "INVALIDADO" },
+    });
+    await tx.desafioOtp.create({ data: { id: desafioId, nome: nome.trim(), telefone, pinId, criadoEm, expiraEm, ordemEnvio } });
+  });
   return { enviado: true, desafioId };
 }
 
@@ -38,7 +56,8 @@ export async function verificarDesafio(id: unknown, codigo: unknown, previousTok
   }
   if (typeof codigo !== "string" || !/^[0-9]{4}$/.test(codigo)) throw new OtpError("CODIGO_INVALIDO");
   const claimed = await prisma.desafioOtp.updateMany({
-    where: { id, estado: "PENDENTE", expiraEm: { gt: new Date() } }, data: { estado: "PROCESSANDO" },
+    where: { id, estado: "PENDENTE", expiraEm: { gt: new Date() }, tentativasIncorretas: { lt: MAX_WRONG_PINS } },
+    data: { estado: "PROCESSANDO" },
   });
   if (claimed.count !== 1) {
     const existing = await prisma.desafioOtp.findUnique({ where: { id }, select: { expiraEm: true } });
@@ -50,8 +69,18 @@ export async function verificarDesafio(id: unknown, codigo: unknown, previousTok
   try {
     await verificarOtp(desafio.pinId, codigo);
   } catch (error) {
-    const retryable = error instanceof OtpError && ["CODIGO_INCORRETO", "LIMITE_EXCEDIDO"].includes(error.code);
-    await prisma.desafioOtp.updateMany({ where: { id, estado: "PROCESSANDO" }, data: { estado: retryable ? "PENDENTE" : "INVALIDADO" } });
+    const wrongPin = error instanceof OtpError && error.code === "CODIGO_INCORRETO";
+    const exhausted = wrongPin && desafio.tentativasIncorretas + 1 >= MAX_WRONG_PINS;
+    const temporary = error instanceof OtpError && (error.code === "LIMITE_EXCEDIDO" ||
+      (error.code === "PROVEDOR_INDISPONIVEL" && error.providerStatus !== undefined));
+    await prisma.desafioOtp.updateMany({
+      where: { id, estado: "PROCESSANDO" },
+      data: {
+        estado: (wrongPin && !exhausted) || temporary ? "PENDENTE" : "INVALIDADO",
+        ...(wrongPin ? { tentativasIncorretas: { increment: 1 } } : {}),
+      },
+    });
+    if (exhausted) throw new OtpError("TENTATIVAS_ESGOTADAS");
     throw error;
   }
   const token = newToken();
@@ -61,7 +90,11 @@ export async function verificarDesafio(id: unknown, codigo: unknown, previousTok
       where: { id, estado: "PROCESSANDO", expiraEm: { gt: new Date() } },
       data: { estado: "CONSUMIDO", consumidoEm: new Date() },
     });
-    if (consumed.count !== 1) throw new AuthError("DESAFIO_EXPIRADO", 410, "Desafio indisponível. Solicite um novo código.");
+    if (consumed.count !== 1) {
+      const current = await tx.desafioOtp.findUnique({ where: { id }, select: { expiraEm: true } });
+      if (current && current.expiraEm <= new Date()) throw new AuthError("DESAFIO_EXPIRADO", 410, "Desafio expirado. Solicite um novo código.");
+      throw new AuthError("DESAFIO_INDISPONIVEL", 409, "Desafio indisponível. Solicite um novo código.");
+    }
     const cliente = await tx.cliente.upsert({
       where: { telefone: desafio.telefone },
       create: { nome: desafio.nome, telefone: desafio.telefone, telefoneVerificado: true },

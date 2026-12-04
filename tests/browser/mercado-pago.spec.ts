@@ -1,4 +1,4 @@
-﻿import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
 const id = "11111111-1111-4111-8111-111111111111";
 const qr = "pix-retornado-pelo-provedor-no-teste";
@@ -11,24 +11,28 @@ async function expectOrderContact(page: Page) {
   const url = new URL((await link.getAttribute("href"))!);
   expect(url.origin + url.pathname).toBe("https://wa.me/5592994093977");
   expect([...url.searchParams]).toEqual([["text",
-    `Olá! Fiz um pedido pelo site Lanche Falcão. Meu pedido é o #${id} e gostaria de entrar em contato com a lanchonete.`,
+    `Olá! Gostaria de obter informações sobre meu pedido nº ${id}, realizado pelo site do Lanche Falcão.`,
   ]]);
   expect(url.hash).toBe("");
 }
 async function setup(page: Page, production = false) {
   let currentId = id;
   let total = 800;
+  let fee = 0;
+  let account = "a".repeat(64);
+  let serverTime: string | undefined;
+  let pixExpiry: string | undefined;
   const orders = new Map<string, { id: string; body: Record<string, unknown> }>();
   const requests: { path: string; body: Record<string, unknown>; key: string | undefined }[] = [];
-  let method = "PIX", status = "PENDENTE", hasAttempt = false, failOrder = false, failPayment = false, cardRejected = false;
+  let method = "PIX", status = "PENDENTE", hasAttempt = false, failOrder = false, failPayment = false;
   let pause: Promise<void> | undefined;
   let pauseConsult: Promise<void> | undefined;
   await page.addInitScript(() => {
     if (!localStorage.getItem("lanche-falcao:cart")) localStorage.setItem("lanche-falcao:cart", JSON.stringify([{ productId: "coxinha-frango", quantity: 2 }]));
     if (!sessionStorage.getItem("lanche-falcao:checkout")) sessionStorage.setItem("lanche-falcao:checkout", JSON.stringify({ orderType: "pickup", address: { postalCode: "", street: "", number: "", neighborhood: "", city: "", state: "", complement: "", reference: "" } }));
   });
-  const order = () => ({ id: currentId, formaPagamento: method, statusPagamento: status, totalCentavos: total });
-  const view = () => ({ pedido: order(), tentativa: hasAttempt ? { id: "attempt", statusExterno: status === "APROVADO" ? "processed" : status === "RECUSADO" ? "failed" : "action_required", detalheExterno: status === "APROVADO" ? "accredited" : "waiting_transfer", codigoErro: null, podeTentarNovamente: status === "RECUSADO", aguardando: status === "PENDENTE", qrCode: method === "PIX" && status === "PENDENTE" ? (currentId === id ? qr : `${qr}-${currentId}`) : null, qrCodeBase64: png, ticketUrl: null } : null });
+  const order = () => ({ id: currentId, formaPagamento: method, statusPagamento: status, subtotalCentavos: total - fee, taxaEntregaCentavos: fee, totalCentavos: total });
+  const view = () => ({ pedido: order(), serverTime, tentativa: hasAttempt ? { id: "attempt", pixExpiraEm: pixExpiry, statusExterno: status === "APROVADO" ? "processed" : status === "RECUSADO" ? "failed" : "action_required", detalheExterno: status === "APROVADO" ? "accredited" : "waiting_transfer", codigoErro: null, podeTentarNovamente: ["RECUSADO", "CANCELADO"].includes(status), aguardando: status === "PENDENTE", qrCode: method === "PIX" && status === "PENDENTE" ? (currentId === id ? qr : `${qr}-${currentId}`) : null, qrCodeBase64: png, ticketUrl: null } : null });
   await page.route("**/*", async route => {
     const url = new URL(route.request().url());
     if (url.href === "https://sdk.mercadopago.com/js/v2") return route.fulfill({ contentType: "application/javascript", body: `
@@ -50,13 +54,15 @@ async function setup(page: Page, production = false) {
     ` });
     if (url.origin !== "http://127.0.0.1:3100") return route.abort();
     if (!url.pathname.startsWith("/api/")) return route.continue();
-    if (url.pathname === "/api/auth/me") return route.fulfill({ json: { autenticado: true, cliente: { nome: "Cliente teste", telefone: "+5592999999999" } } });
+    if (url.pathname === "/api/auth/me") return route.fulfill({ json: { autenticado: true, checkoutScope: account, cliente: { nome: "Cliente teste", telefone: "+5592999999999" } } });
+    if (url.pathname === "/api/pedidos" && route.request().method() === "GET") return route.fulfill({ json: { pedidos: orders.size ? [order()] : [] } });
     if (url.pathname === "/api/pagamentos/config") return route.fulfill({ json: { publicKey: "mock-public", ambiente: production ? "production" : "test", payerEmail: production ? null : "test@testuser.com" } });
     if (route.request().method() === "PATCH" && url.pathname === `/api/pedidos/${currentId}`) {
       const body = route.request().postDataJSON();
       requests.push({ path: url.pathname, body, key: undefined });
-      if (hasAttempt || status !== "PENDENTE") return route.fulfill({ status: 409, json: { mensagem: "Já existe um pagamento para este pedido." } });
+      if ((hasAttempt && status === "PENDENTE") || status === "APROVADO") return route.fulfill({ status: 409, json: { mensagem: "Já existe um pagamento para este pedido." } });
       method = body.formaPagamento;
+      status = "PENDENTE";
       return route.fulfill({ json: { pedido: order() } });
     }
     if (route.request().method() === "POST") {
@@ -70,7 +76,8 @@ async function setup(page: Page, production = false) {
         if (!orders.has(key)) {
           currentId = orders.size ? `22222222-2222-4222-8222-${String(orders.size).padStart(12, "0")}` : id;
           orders.set(key, { id: currentId, body: structuredClone(body) });
-          total = body.itens.reduce((sum: number, item: { quantity: number }) => sum + item.quantity * 400, 0);
+          fee = body.tipo === "ENTREGA" ? 300 : 0;
+          total = fee + body.itens.reduce((sum: number, item: { quantity: number }) => sum + item.quantity * 400, 0);
           hasAttempt = false; status = "PENDENTE";
         } else currentId = orders.get(key)!.id;
         return route.fulfill({ status: 201, json: { pedido: order() } });
@@ -79,7 +86,8 @@ async function setup(page: Page, production = false) {
         if (failPayment) { failPayment = false; return route.abort(); }
         if (body.consultar) { await pauseConsult; return route.fulfill({ json: view() }); }
         hasAttempt = true;
-        if (method === "CARTAO" && !body.consultar) status = cardRejected ? "RECUSADO" : "APROVADO";
+        if (method === "PIX") status = "PENDENTE";
+        if (method === "CARTAO") return route.fulfill({ status: 503, json: { erro: "CARTAO_INDISPONIVEL" } });
         return route.fulfill({ json: view() });
       }
     }
@@ -87,13 +95,58 @@ async function setup(page: Page, production = false) {
     if (url.pathname.endsWith("/pagamento")) return route.fulfill({ json: view() });
     return route.abort();
   });
-  return { requests, approve: () => { status = "APROVADO"; }, pause: (value: Promise<void>) => { pause = value; }, pauseConsult: (value: Promise<void>) => { pauseConsult = value; }, failOrder: () => { failOrder = true; }, failPayment: () => { failPayment = true; }, rejectCard: (value: boolean) => { cardRejected = value; } };
+  return { requests, approve: () => { status = "APROVADO"; }, expire: () => { status = "CANCELADO"; },
+    setAccount: (scope: string) => { account = scope; }, setClock: (time: string, expiry: string) => { serverTime = time; pixExpiry = expiry; },
+    pause: (value: Promise<void>) => { pause = value; }, pauseConsult: (value: Promise<void>) => { pauseConsult = value; }, failOrder: () => { failOrder = true; }, failPayment: () => { failPayment = true; } };
 }
 async function begin(page: Page, method: string) {
   await page.goto("/checkout");
   await page.getByRole("radio", { name: method, exact: true }).check();
   await page.getByRole("button", { name: "Finalizar pedido", exact: true }).click();
 }
+
+test("contador usa a hora do servidor e mantém o pedido ao trocar após expiração confirmada", async ({ page }) => {
+  await page.clock.install();
+  const api = await setup(page);
+  api.setClock("2030-01-01T12:00:00Z", "2030-01-01T12:00:10Z");
+  await begin(page, "PIX");
+  await expect(page.locator("time")).toHaveText("00:10");
+  api.setClock("2030-01-01T12:00:09Z", "2030-01-01T12:00:10Z");
+  await page.reload();
+  await expect(page.locator("time")).toHaveText("00:01");
+  api.setClock("2030-01-01T12:00:11Z", "2030-01-01T12:00:10Z");
+  await page.clock.fastForward(1500);
+  await expect(page.getByLabel("Pix Copia e Cola")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Gerar novo Pix" })).toHaveCount(0);
+  api.expire();
+  await page.clock.fastForward(6000);
+  await expect(page.getByRole("button", { name: "Gerar novo Pix" })).toBeVisible();
+  await page.getByRole("button", { name: "Alterar forma de pagamento" }).click();
+  await page.getByRole("radio", { name: "Dinheiro", exact: true }).check();
+  await page.getByRole("button", { name: "Confirmar forma de pagamento" }).click();
+  await expect(page.getByRole("heading", { name: "Pedido criado" })).toBeVisible();
+  expect(api.requests.filter(request => request.path === "/api/pedidos")).toHaveLength(1);
+});
+
+test("recupera por lista autenticada sem storage e não reusa intenção ao trocar de conta", async ({ page }) => {
+  const api = await setup(page);
+  await begin(page, "Dinheiro");
+  await expect(page.getByRole("heading", { name: "Pedido criado" })).toBeVisible();
+  await page.evaluate(() => sessionStorage.removeItem("lanche-falcao:order-flow"));
+  await page.reload();
+  await page.getByRole("button", { name: "Consultar pedidos recentes" }).click();
+  await page.getByRole("button", { name: `Retomar pedido ${id}` }).click();
+  await expect(page.getByRole("heading", { name: "Pedido criado" })).toBeVisible();
+  await page.evaluate(() => sessionStorage.setItem("lanche-falcao:order-flow", JSON.stringify({
+    scope: "a".repeat(64), key: crypto.randomUUID(), pedidoId: "11111111-1111-4111-8111-111111111111",
+    body: { tipo: "RETIRADA", formaPagamento: "DINHEIRO", itens: [{ productId: "coxinha-frango", quantity: 2 }] },
+  })));
+  api.setAccount("b".repeat(64));
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Finalizar pedido" })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem("lanche-falcao:order-flow"))).toBeNull();
+  expect(api.requests.filter(request => request.path === "/api/pedidos")).toHaveLength(1);
+});
 test("troca para dinheiro no mesmo pedido sem gerar Pix e retoma após recarregar", async ({ page }) => {
   const api = await setup(page, true);
   await begin(page, "PIX");
@@ -102,7 +155,7 @@ test("troca para dinheiro no mesmo pedido sem gerar Pix e retoma após recarrega
   await page.getByRole("radio", { name: "Dinheiro" }).check();
   await page.getByRole("button", { name: "Confirmar forma de pagamento" }).click();
   await expect(page.getByText("Pagamento em dinheiro no recebimento/retirada.")).toBeVisible();
-  await expect(page.getByText(/Total: R\$\s*8,00/)).toBeVisible();
+  await expect(page.locator("dl").filter({ hasText: "Subtotal dos produtos" }).locator("dd").last()).toHaveText(/R\$\s*8,00/);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Pedido criado" })).toBeVisible();
   expect(api.requests.filter(request => request.path === "/api/pedidos")).toHaveLength(1);
@@ -129,11 +182,11 @@ test("Pix pausa oculto, recupera erro e confirma automaticamente sem nova cobran
   api.failPayment();
   await visibility(false);
   await page.clock.runFor(10);
-  await expect(page.getByText(/A resposta não chegou/)).toBeVisible();
+  await expect(page.getByText(/Consulta temporariamente indisponível/)).toBeVisible();
   expect(consultations()).toHaveLength(1);
   let release!: () => void;
   api.pauseConsult(new Promise<void>(resolve => { release = resolve; }));
-  await page.clock.fastForward(25000);
+  await page.clock.fastForward(65000);
   await expect.poll(() => consultations().length).toBe(2);
   await page.clock.fastForward(13000);
   expect(consultations()).toHaveLength(2);
@@ -173,16 +226,12 @@ test("Pix de produção solicita e-mail e não gera cobrança automaticamente", 
   await expect(page.getByLabel("Pix Copia e Cola", { exact: true })).toHaveValue(qr);
   expect(api.requests.filter(request => request.path.endsWith("/pagamento"))).toHaveLength(1);
 });
-test("cartão de produção solicita e-mail no Brick sem preencher fixture", async ({ page }) => {
+test("cartão fica indisponível no checkout no perfil produtivo simulado", async ({ page }) => {
   const api = await setup(page, true);
-  await begin(page, "Cartão");
-  await page.getByLabel("E-mail do cartão").fill("comprador@dominio.com.br");
-  await page.getByRole("button", { name: "Pagar com cartão de teste" }).click();
-  await expect(page.getByText("Pagamento aprovado.", { exact: true })).toBeVisible();
-  const body = api.requests.find(request => request.path.endsWith("/pagamento"))!.body;
-  expect(body).toMatchObject({ payer: { email: "comprador@dominio.com.br" } });
-  expect(body).not.toHaveProperty("card_number");
-  expect(body).not.toHaveProperty("transaction_amount");
+  await page.goto("/checkout");
+  await expect(page.getByRole("radio", { name: "Cartão" })).toBeDisabled();
+  await expect(page.getByLabel("E-mail do cartão")).toHaveCount(0);
+  expect(api.requests).toHaveLength(0);
 });
 for (const change of ["quantity", "replace", "payment", "change", "delivery"] as const) {
   test(`nova intenção (${change}) exige finalizar novamente e preserva pedido anterior`, async ({ page }) => {
@@ -218,7 +267,7 @@ for (const change of ["quantity", "replace", "payment", "change", "delivery"] as
       const payments = api.requests.filter(request => request.path.endsWith("/pagamento"));
       expect(payments[0].path).not.toBe(payments[1].path);
       expect(payments[0].key).not.toBe(payments[1].key);
-      if (change === "quantity") await expect(page.getByText(/Total: R\$\s*12,00/)).toBeVisible();
+      if (change === "quantity") await expect(page.locator("dl").filter({ hasText: "Subtotal dos produtos" }).locator("dd").last()).toHaveText(/R\$\s*12,00/);
     }
     await page.reload();
     await expect(page.getByRole("button", { name: "Finalizar pedido", exact: true })).toHaveCount(0);
@@ -244,7 +293,27 @@ test("dinheiro confirma pedido, preserva troco e só limpa carrinho ao concluir"
   await expect(page.getByText("Seu carrinho está vazio.")).toBeVisible();
 });
 for (const width of [320, 375, 430, 768, 1024, 1440]) {
+  for (const method of ["Cartão", "Dinheiro"] as const) {
+    test(`${method} sem overflow em ${width}px`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setup(page);
+      if (method === "Cartão") await page.goto("/checkout");
+      else await begin(page, method);
+      const action = method === "Cartão" ? page.getByRole("radio", { name: "Cartão" }) :
+        page.getByRole("button", { name: "Concluir pedido", exact: true });
+      if (method === "Cartão") await expect(action).toBeDisabled();
+      await expect(action).toBeVisible();
+      await action.scrollIntoViewIfNeeded();
+      await expect(action).toBeInViewport();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      if ([320, 768, 1440].includes(width)) {
+        await page.screenshot({ path: testInfo.outputPath("pagamento.png"), fullPage: true });
+      }
+    });
+  }
+
   test(`PIX, cópia, reload e confirmação em ${width}px`, async ({ page, context }) => {
+    await page.clock.install();
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.setViewportSize({ width, height: 900 });
     const api = await setup(page);
@@ -265,7 +334,7 @@ for (const width of [320, 375, 430, 768, 1024, 1440]) {
     expect(api.requests.filter(request => request.path === "/api/pedidos")).toHaveLength(1);
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lanche-falcao:cart")!))).toHaveLength(1);
     api.approve();
-    await page.getByRole("button", { name: "Verificar pagamento" }).click();
+    await page.clock.fastForward(6000);
     await expect(page.getByText("Pagamento aprovado.")).toBeVisible();
     await page.getByRole("button", { name: "Concluir pedido", exact: true }).click();
     await expect(page.getByText("Seu carrinho está vazio.")).toBeVisible();
@@ -289,24 +358,13 @@ test("duplo clique e falha da criação recuperam mesma chave após reload", asy
   expect(api.requests[0].key).toBe(api.requests[1].key);
   expect(api.requests[0].body).toEqual(api.requests[1].body);
 });
-test("Brick transmite token permitido, trata recusa e tenta novamente no mesmo Pedido", async ({ page }) => {
+test("cartão fica indisponível no checkout simulado e nenhum token é enviado", async ({ page }) => {
   const api = await setup(page);
-  api.rejectCard(true);
-  await begin(page, "Cartão");
-  await page.getByRole("button", { name: "Pagar com cartão de teste" }).click();
-  await expect(page.getByText("Pagamento recusado.")).toBeVisible();
-  const first = api.requests.find(request => request.path.endsWith("/pagamento"))!;
-  expect(first.body).toMatchObject({ card: { token: "mock_token_123456789", payment_type_id: "credit_card" } });
-  expect(JSON.stringify(first.body)).not.toContain("SHOULD_NOT_FORWARD");
-  expect(JSON.stringify(first.body)).not.toContain("transaction_amount");
+  await page.goto("/checkout");
+  await expect(page.getByRole("radio", { name: "Cartão" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Pagar com cartão de teste" })).toHaveCount(0);
   expect(await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }))).not.toContain("mock_token");
-  api.rejectCard(false);
-  await page.getByRole("button", { name: "Tentar pagamento novamente" }).click();
-  await page.getByRole("button", { name: "Pagar com cartão de teste" }).click();
-  await expect(page.getByText("Pagamento aprovado.")).toBeVisible();
-  expect(api.requests.filter(request => request.path === "/api/pedidos")).toHaveLength(1);
-  const payments = api.requests.filter(request => request.path.endsWith("/pagamento"));
-  expect(payments[0].key).not.toBe(payments[1].key);
+  expect(api.requests).toHaveLength(0);
 });
 test("itens adicionados depois da confirmação não são apagados", async ({ page }) => {
   await setup(page);
@@ -317,19 +375,21 @@ test("itens adicionados depois da confirmação não são apagados", async ({ pa
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lanche-falcao:cart")!)[0].quantity)).toBe(3);
 });
 
-test("falha de rede no pagamento permite repetir o mesmo token/chave sem novo Pedido", async ({ page }) => {
-  const api = await setup(page);
+test("falha de rede no Pix com pagador permite repetir o mesmo corpo e chave sem novo pedido", async ({ page }) => {
+  const api = await setup(page, true);
   api.failPayment();
-  await begin(page, "Cartão");
-  await page.getByRole("button", { name: "Pagar com cartão de teste" }).click();
+  await begin(page, "PIX");
+  await page.getByLabel("E-mail do comprador").fill("comprador@dominio.com.br");
+  await page.getByRole("button", { name: "Gerar Pix", exact: true }).click();
   await expect(page.getByRole("button", { name: "Repetir mesma tentativa" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Pagar com cartão de teste" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Gerar Pix", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Repetir mesma tentativa" }).click();
-  await expect(page.getByText("Pagamento aprovado.")).toBeVisible();
+  await expect(page.getByLabel("Pix Copia e Cola")).toHaveValue(qr);
   const calls = api.requests.filter(request => request.path.endsWith("/pagamento"));
   expect(calls).toHaveLength(2);
   expect(calls[0].key).toBe(calls[1].key);
   expect(calls[0].body).toEqual(calls[1].body);
+  expect(api.requests.filter(request => request.path === "/api/pedidos")).toHaveLength(1);
 });
 
 test("Pix automático com resposta perdida não inventa QR e repete a mesma chave", async ({ page }) => {

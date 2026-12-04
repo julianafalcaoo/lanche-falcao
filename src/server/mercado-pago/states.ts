@@ -1,11 +1,12 @@
 export type PaymentStatus = "PENDENTE" | "APROVADO" | "RECUSADO" | "CANCELADO" | "ESTORNADO" | "ESTORNADO_PARCIAL" | "CONTESTADO";
 
 export const hasPaid = (status: string | null) => ["APROVADO", "ESTORNADO", "ESTORNADO_PARCIAL", "CONTESTADO"].includes(status ?? "");
+export const canRetryPayment = (attempt: { encerrada: boolean; statusLocal: string | null }) =>
+  attempt.encerrada && ["RECUSADO", "CANCELADO"].includes(attempt.statusLocal ?? "");
 
-// Recebimento do pedido e bloqueio de nova cobrança não autorizam preparo.
-// Dinheiro pendente também exige confirmação operacional futura; nunca vira pago aqui.
 export const canPrepare = (method: string | null, status: string | null) =>
-  (method === "PIX" || method === "CARTAO") && status === "APROVADO";
+  method === "DINHEIRO" ? status === "PENDENTE" || status === "APROVADO" :
+    (method === "PIX" || method === "CARTAO") && status === "APROVADO";
 
 /** Sem revisão remota confiável, nunca reabrir cobrança por uma leitura regressiva. */
 export function acceptsTransition(previous: string | null, next: PaymentStatus) {
