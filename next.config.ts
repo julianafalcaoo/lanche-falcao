@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  output: process.env.LF_DOCKER_BUILD === "1" ? "standalone" : undefined,
   distDir: process.env.LF_PLAYWRIGHT_BUILD === "1" ? ".next-playwright" : ".next",
   reactCompiler: true,
   poweredByHeader: false,
@@ -18,3 +19,4 @@ const nextConfig: NextConfig = {
 };
 
 export default nextConfig;
+
