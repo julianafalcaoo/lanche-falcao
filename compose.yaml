@@ -18,5 +18,35 @@ services:
       retries: 10
       start_period: 10s
 
+  migrate:
+    build:
+      context: .
+      target: migration
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/lanche_falcao
+      DIRECT_URL: postgresql://postgres:postgres@postgres:5432/lanche_falcao
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      target: runner
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/lanche_falcao
+      DIRECT_URL: postgresql://postgres:postgres@postgres:5432/lanche_falcao
+      MERCADO_PAGO_AMBIENTE: test
+      DATABASE_POOL_MAX: "3"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
 volumes:
   postgres_data:

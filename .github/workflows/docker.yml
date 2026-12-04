@@ -1,0 +1,49 @@
+name: Docker Validation
+
+on:
+  push:
+    branches:
+      - feat/docker
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate Compose
+        run: docker compose config --quiet
+
+      - name: Build Docker images
+        run: docker compose build
+
+      - name: Start containers
+        run: docker compose up -d
+
+      - name: Validate application
+        run: |
+          curl --fail --retry 30 --retry-delay 5 --retry-connrefused --max-time 10 http://127.0.0.1:3000/
+          curl --fail http://127.0.0.1:3000/admin
+          curl --fail http://127.0.0.1:3000/api/openapi
+
+      - name: Container status
+        if: always()
+        run: docker compose ps -a
+
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v
